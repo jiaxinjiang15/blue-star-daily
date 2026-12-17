@@ -1,0 +1,47 @@
+plugins {
+    id 'com.android.application' version '9.4.0'
+    id 'com.chaquo.python' version '17.2.0'
+}
+
+android {
+    namespace = 'com.blue.auto'
+    compileSdk {
+        version = release(37) {
+            minorApiLevel = 2
+        }
+    }
+    buildToolsVersion = '37.0.0'
+    defaultConfig {
+        applicationId = 'com.blue.auto'
+        minSdk = 30
+        targetSdk = 37
+        versionCode = 21
+        versionName = '1.0.19'
+        ndk {
+            abiFilters.addAll(['arm64-v8a'])
+        }
+    }
+    buildTypes {
+        debug {
+            minifyEnabled = false
+        }
+        release {
+            minifyEnabled = false
+        }
+    }
+}
+
+chaquopy {
+    defaultConfig {
+        version = '3.14'
+        def hp = providers.gradleProperty('blue.hostPython').getOrNull()
+        if (hp) {
+            buildPython(hp)
+        }
+        extractPackages('cv2', 'rapidocr')
+        pip {
+            options('--no-index', '--find-links', rootProject.file('wheelhouse').absolutePath, '--only-binary=:all:')
+            install('-r', 'requirements.txt')
+        }
+    }
+}

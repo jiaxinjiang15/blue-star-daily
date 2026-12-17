@@ -1,0 +1,1776 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+蓝色星原：旅谣 - ADB 日常自动脚本
+
+功能：
+  1. 家园中枢一键收取
+  2. 栗栗花小铺购买金麦种子 / 月麻种子（当天限购，已售罄跳过）
+  3. 种子仓库手动排序（长按拖动）
+  4. 日常委托·结晶萃取 IV 自动清体力：
+     够三倍就三倍领取，不够就一倍领取，连一倍都不够用凝萃原初水滴，
+     绝不使用两倍领取或红色秘虹晶
+  5. 日常活跃：领取已完成任务奖励和宝箱，进度到 100 即完成
+  6. 任何条件失败：立即停手、发系统通知、保存进度；接管后重跑可继续
+
+只通过 ADB 截图 + 点击工作，不修改游戏数据。
+用法：
+  python3 blue_star_auto.py
+  python3 blue_star_auto.py --tasks seeds,stamina
+  python3 blue_star_auto.py --tasks all --no-restart
+  python3 blue_star_auto.py --daemon 04:10
+"""
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import re
+import shlex
+import subprocess
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Iterable, Optional
+
+import numpy as np
+from PIL import Image
+
+try:
+    from rapidocr_onnxruntime import RapidOCR
+except Exception as exc:  # pragma: no cover
+    RapidOCR = None
+    _rapidocr_import_error = exc
+
+PKG = "com.manjuu.promilia"
+SCREEN_W = 2800
+SCREEN_H = 1260
+
+# 页面上通用按钮。布局基于 2800x1260 横屏。
+X_CLOSE = (2600, 66)
+HOME_HUB_X = (2600, 66)
+SCENE_LEAVE_HOUSE = (503, 331)
+CONFIRM_POPUP = (1811, 817)
+MENU_SPIRAL = (230, 68)
+
+# 主菜单图标
+MENU_ACTIVITY = (2308, 92)
+MENU_HOME_HUB = (930, 1180)
+MENU_HOME = (1177, 1181)
+MENU_COMMISSION = (2349, 938)
+
+# 家园中枢
+HUB_BASKET = (669, 748)
+HUB_RANCH_BASKET = (2260, 900)
+HUB_FARM = (1754, 1157)
+FARM_SEED_MANAGE = (2310, 1204)
+SEED_ONE_CLICK_ADD = (2539, 1103)
+# 种子仓库队列：行优先，1-6 在上排，7-12 在下排（参考分辨率 2800x1260）
+SEED_QUEUE_COLS = (835, 1061, 1288, 1514, 1740, 1965)
+SEED_QUEUE_ROWS = (405, 640)
+SEED_QUEUE_SLOTS = tuple((x, y) for y in SEED_QUEUE_ROWS for x in SEED_QUEUE_COLS)
+
+# 家园林
+NPC_SEED_SHOP = (1738, 595)
+JOYSTICK_FORWARD_RIGHT = ((655, 910), (760, 820), 1200)
+
+# 种子小铺
+SHOP_MAX = (2376, 1024)
+SHOP_BUY_ALL = (2308, 1153)
+SHOP_GRID_UP = ((500, 900), (500, 300), 500)
+SHOP_GRID_DOWN = ((500, 300), (500, 550), 500)
+
+# 委托
+COMMISSION_DAILY = (1838, 847)
+STAGE_CRYSTAL = (867, 780)
+STAGE_TAB_BASIC = (867, 1179)
+STAGE_DIFFICULTY_4 = (2288, 413)
+STAGE_DIFFICULTY_1 = (2001, 413)
+STAGE_SINGLE = (2437, 997)
+STAGE_START = (2138, 1172)
+AUTO_BATTLE = (2612, 80)
+
+# 活跃度宝箱 (阈值, x, y)
+ACTIVITY_CHESTS = [
+    (20, 1003, 1120),
+    (40, 1310, 1120),
+    (60, 1617, 1120),
+    (80, 1924, 1120),
+    (100, 2231, 1120),
+]
+
+LOOT_POPUP_TEXTS = ("获得", "点击下方空白处关闭")
+LOG_DIR = Path(__file__).resolve().parent / "logs"
+STATE_PATH = Path(__file__).resolve().parent / "promilia_state.json"
+TASK_LABELS = {
+    "home": "家园领取",
+    "seeds": "种子购买/排序",
+    "stamina": "清体力",
+    "activity": "日常活跃",
+}
+
+
+class NeedHuman(RuntimeError):
+    """遇到必须由玩家处理的条件。脚本会停手、发通知并退出，不再做任何输入。"""
+
+    pass
+
+
+class RunCancelled(RuntimeError):
+    """用户在 App 里按了停止。"""
+
+    pass
+
+
+@dataclass
+class OcrItem:
+    text: str
+    cx: int
+    cy: int
+    box: tuple[int, int, int, int]
+    score: float = 0.0
+
+    @property
+    def x1(self):
+        return self.box[0]
+
+    @property
+    def y1(self):
+        return self.box[1]
+
+    @property
+    def x2(self):
+        return self.box[2]
+
+    @property
+    def y2(self):
+        return self.box[3]
+
+
+@dataclass
+class OcrResult:
+    image: np.ndarray
+    items: list[OcrItem] = field(default_factory=list)
+
+    @property
+    def text(self) -> str:
+        return " ".join(i.text for i in self.items)
+
+    def has(self, word: str) -> bool:
+        return word in self.text
+
+    def find_all(self, word: str, region=None, exact=False):
+        out = []
+        for item in self.items:
+            matched = item.text == word if exact else word in item.text
+            if not matched:
+                continue
+            if region and not (
+                region[0] <= item.cx <= region[2] and region[1] <= item.cy <= region[3]
+            ):
+                continue
+            out.append(item)
+        return out
+
+    def find_one(self, word: str, region=None, exact=False):
+        found = self.find_all(word, region=region, exact=exact)
+        if not found:
+            return None
+        # 精确匹配优先，其次识别分数高、靠上的
+        found.sort(key=lambda i: (i.text != word, -i.score, i.cy))
+        return found[0]
+
+
+class BlueStarBot:
+    def __init__(
+        self,
+        serial: Optional[str] = None,
+        verbose: bool = True,
+        ocr_engine=None,
+        resume_hint: str = "处理后告诉我“继续”或重跑同一命令，会跳过已完成任务继续做。",
+        failure_title: str = "蓝色星原脚本需要你接管",
+    ):
+        if ocr_engine is None:
+            if RapidOCR is None:
+                raise RuntimeError(
+                    "缺少 RapidOCR，请先执行: pip install rapidocr_onnxruntime"
+                ) from _rapidocr_import_error
+            ocr_engine = RapidOCR()
+        self.serial = serial
+        self.verbose = verbose
+        self.ocr_engine = ocr_engine
+        self.resume_hint = resume_hint
+        self.failure_title = failure_title
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        self.started_at = datetime.now()
+        self.log_path = LOG_DIR / f"run-{self.started_at.strftime('%Y%m%d-%H%M%S')}.log"
+        self._last_image = None
+        # 断点/进度信息，用于失败通知和接管后继续
+        self.day = self.game_day()
+        self.tasks: list[str] = []
+        self.completed: list[str] = []
+        self.current_task: Optional[str] = None
+        self.current_step = ""
+        self.status = "idle"
+        self.failure = ""
+        self.seeds_bought = False
+
+    # ------------------------------------------------------------------ state/progress
+    @staticmethod
+    def game_day() -> str:
+        """游戏每天 04:00 换日，用 04:00 前的 4 小时仍算前一天。"""
+        return (datetime.now() - timedelta(hours=4)).strftime("%Y-%m-%d")
+
+    def _save_state(self):
+        data = {
+            "day": self.day,
+            "tasks": self.tasks,
+            "completed": self.completed,
+            "current_task": self.current_task,
+            "current_step": self.current_step,
+            "status": self.status,
+            "failure": self.failure,
+            "seeds_bought": self.seeds_bought,
+            "updated": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        try:
+            STATE_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    def _load_state(self, requested_tasks: list[str], fresh: bool):
+        self.tasks = list(requested_tasks)
+        self.completed = []
+        self.current_task = None
+        self.current_step = ""
+        self.status = "idle"
+        self.failure = ""
+        self.seeds_bought = False
+        if fresh or not STATE_PATH.exists():
+            return
+        try:
+            data = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        if data.get("day") != self.game_day():
+            return
+        if data.get("status") == "done" and set(requested_tasks).issubset(set(data.get("completed", []))):
+            # 同一天重新运行，已经全部完成了也继续跳过
+            pass
+        self.completed = [t for t in data.get("completed", []) if t in TASK_LABELS]
+        self.current_task = data.get("current_task")
+        self.current_step = data.get("current_step", "")
+        self.status = data.get("status", "idle")
+        self.failure = data.get("failure", "")
+        self.seeds_bought = bool(data.get("seeds_bought", False))
+
+    def set_step(self, step: str):
+        self.current_step = step
+        self._save_state()
+
+    def progress_line(self) -> str:
+        done = "、".join(TASK_LABELS.get(t, t) for t in self.completed) or "无"
+        current = TASK_LABELS.get(self.current_task, self.current_task or "无")
+        extra = f"（{self.current_step}）" if self.current_step else ""
+        pending = [
+            TASK_LABELS.get(t, t)
+            for t in self.tasks
+            if t not in self.completed and t != self.current_task
+        ]
+        tail = f"；后续：{'、'.join(pending)}" if pending else ""
+        return f"已完成：{done}；当前：{current}{extra}{tail}"
+
+    # ------------------------------------------------------------------ fail fast / notification
+    def notify(self, title: str, message: str):
+        """发系统通知。只发通知，不点游戏画面。"""
+        try:
+            shell_cmd = (
+                "cmd notification post -S bigtext -t "
+                + shlex.quote(title)
+                + " promilia-bot "
+                + shlex.quote(message)
+            )
+            self._cmd(["shell", shell_cmd], check=False, text=True, timeout=15)
+        except Exception as exc:
+            self.log(f"发送通知失败: {exc!r}")
+
+    def need_human(self, reason: str):
+        """条件失败：发通知、保存进度、停止一切输入。"""
+        if self.status != "failed":
+            self.status = "failed"
+            self.failure = reason
+            self._save_state()
+            self.log(f"需要人工接管：{reason} | {self.progress_line()}")
+            try:
+                image = self.screenshot()
+                Image.fromarray(image).save(LOG_DIR / "last_failure.png")
+            except Exception:
+                pass
+            message = (
+                f"{reason}\n{self.progress_line()}\n"
+                f"脚本已停手，不会再操作游戏。{self.resume_hint}"
+            )
+            self.notify(self.failure_title, message)
+        raise NeedHuman(reason)
+
+    # ------------------------------------------------------------------ adb
+    def _cmd(self, args: Iterable[str], timeout=30, check=True, text=False):
+        cmd = ["adb"]
+        if self.serial:
+            cmd += ["-s", self.serial]
+        cmd += list(args)
+        try:
+            proc = subprocess.run(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=timeout,
+                check=False,
+                text=text,
+            )
+        except subprocess.TimeoutExpired:
+            self.log(f"ADB 超时: {' '.join(cmd)}")
+            raise
+        if check and proc.returncode != 0:
+            err = proc.stderr if text else proc.stderr.decode("utf-8", "ignore")
+            raise RuntimeError(f"ADB 失败 ({proc.returncode}): {' '.join(cmd)}: {err[:500]}")
+        return proc
+
+    def log(self, message: str):
+        line = f"[{datetime.now().strftime('%H:%M:%S')}] {message}"
+        print(line, flush=True)
+        with self.log_path.open("a", encoding="utf-8") as f:
+            f.write(line + "\n")
+
+    def check_device(self):
+        proc = self._cmd(["devices"], check=False, text=True)
+        lines = [l for l in proc.stdout.splitlines() if "\t" in l]
+        usable = [l for l in lines if l.split("\t")[1].strip() == "device"]
+        if not usable:
+            raise RuntimeError(
+                "没有可用的 ADB 设备。请在手机上允许 USB/无线调试授权，或检查 adb devices。"
+            )
+
+    def _game_foreground(self) -> bool:
+        try:
+            proc = self._cmd(
+                ["shell", "dumpsys window | grep -E 'mCurrentFocus' | head -1"],
+                check=False,
+                text=True,
+                timeout=10,
+            )
+            return PKG in (proc.stdout or "")
+        except Exception:
+            return False
+
+    def _in_foreground(self):
+        """任何点击/按键前确认游戏在前台；否则停手并通知。"""
+        if not self._game_foreground():
+            self.need_human("游戏不在前台，脚本已停止，没有操作其他应用")
+
+    def tap(self, x: int, y: int, wait: float = 0.25):
+        self._in_foreground()
+        self._cmd(["shell", "input", "tap", str(int(x)), str(int(y))])
+        if wait:
+            time.sleep(wait)
+
+    def swipe(self, x1, y1, x2, y2, duration_ms=500, wait: float = 0.5):
+        self._in_foreground()
+        self._cmd(
+            [
+                "shell",
+                "input",
+                "swipe",
+                str(int(x1)),
+                str(int(y1)),
+                str(int(x2)),
+                str(int(y2)),
+                str(int(duration_ms)),
+            ]
+        )
+        if wait:
+            time.sleep(wait)
+
+    def long_press_drag(self, x1: int, y1: int, x2: int, y2: int, hold_ms: int = 950, move_ms: int = 750, wait: float = 0.6):
+        self._in_foreground()
+        self._cmd(
+            [
+                "shell",
+                "input",
+                "draganddrop",
+                str(int(x1)),
+                str(int(y1)),
+                str(int(x2)),
+                str(int(y2)),
+                str(int(hold_ms + move_ms)),
+            ]
+        )
+        if wait:
+            time.sleep(wait)
+
+    def keyevent(self, key: str, wait: float = 0.5):
+        self._in_foreground()
+        self._cmd(["shell", "input", "keyevent", key])
+        if wait:
+            time.sleep(wait)
+
+    def screenshot(self) -> np.ndarray:
+        proc = self._cmd(["exec-out", "screencap", "-p"], timeout=25, check=False)
+        if proc.returncode != 0 or not proc.stdout:
+            raise RuntimeError("截图失败")
+        img = Image.open(io.BytesIO(proc.stdout)).convert("RGB")
+        arr = np.array(img)
+        self._last_image = arr
+        return arr
+
+    # ------------------------------------------------------------------ ocr
+    def ocr(self, image: np.ndarray, crop=None, scale: float = 1.0) -> list[OcrItem]:
+        target = image
+        ox, oy = 0, 0
+        if crop is not None:
+            x1, y1, x2, y2 = crop
+            target = image[y1:y2, x1:x2]
+            ox, oy = x1, y1
+        if scale != 1.0:
+            h, w = target.shape[:2]
+            target = np.array(
+                Image.fromarray(target).resize(
+                    (max(1, int(w * scale)), max(1, int(h * scale))),
+                    Image.Resampling.LANCZOS,
+                )
+            )
+        result, _ = self.ocr_engine(target)
+        items: list[OcrItem] = []
+        for box, text, score in result or []:
+            xs = [p[0] / scale + ox for p in box]
+            ys = [p[1] / scale + oy for p in box]
+            x1, y1, x2, y2 = min(xs), min(ys), max(xs), max(ys)
+            items.append(
+                OcrItem(
+                    text=str(text).strip(),
+                    cx=int((x1 + x2) / 2),
+                    cy=int((y1 + y2) / 2),
+                    box=(int(x1), int(y1), int(x2), int(y2)),
+                    score=float(score),
+                )
+            )
+        return items
+
+    def read(self, crop=None, scale: float = 1.0) -> OcrResult:
+        image = self.screenshot()
+        return OcrResult(image=image, items=self.ocr(image, crop=crop, scale=scale))
+
+    def wait_until(
+        self,
+        predicate,
+        timeout: float = 30,
+        interval: float = 2.0,
+        desc: str = "",
+    ) -> OcrResult:
+        deadline = time.time() + timeout
+        last = None
+        while time.time() < deadline:
+            last = self.read()
+            try:
+                if predicate(last):
+                    return last
+            except Exception:
+                pass
+            time.sleep(interval)
+        if desc:
+            self.log(f"等待超时（{desc}）: {last.text[:300] if last else '无画面'}")
+        return last if last is not None else self.read()
+
+    # ------------------------------------------------------------------ helpers
+    def click_text(
+        self,
+        result: OcrResult,
+        word: str,
+        exact: bool = False,
+        region=None,
+        wait: float = 1.0,
+    ) -> bool:
+        item = result.find_one(word, region=region, exact=exact)
+        if not item:
+            return False
+        self.log(f"点击「{word}」@({item.cx},{item.cy})")
+        self.tap(item.cx, item.cy, wait=wait)
+        return True
+
+    def click_required(self, result: OcrResult, word: str, exact=False, region=None, wait=1.0):
+        if not self.click_text(result, word, exact=exact, region=region, wait=wait):
+            self.need_human(f"找不到「{word}」")
+        return True
+
+    def dismiss_reward(self) -> bool:
+        dismissed = False
+        for _ in range(4):
+            res = self.read()
+            if any(t in res.text for t in LOOT_POPUP_TEXTS):
+                self.log("关闭奖励弹窗")
+                self.tap(1400, 1000, wait=1.0)
+                dismissed = True
+                continue
+            # 家园收取界面 / 等级提升弹窗
+            if "收获物品" in res.text:
+                self.tap(2417, 230, wait=1.0)
+                dismissed = True
+                continue
+            if "家园等级提升" in res.text:
+                self.tap(2400, 1000, wait=1.0)
+                dismissed = True
+                continue
+            # 已领取的活跃宝箱会打开右下角奖励预览，点空白处关掉
+            if "奖励预览" in res.text:
+                self.tap(600, 300, wait=0.8)
+                dismissed = True
+                continue
+            break
+        return dismissed
+
+    def press_back(self):
+        self.keyevent("4", wait=0.8)
+
+    # ------------------------------------------------------------------ launch / normalize
+    def launch_game(self, restart: bool = True):
+        self.log("准备启动游戏")
+        self._cmd(["shell", "input", "keyevent", "KEYCODE_WAKEUP"], check=False, text=True)
+        self._cmd(["shell", "wm", "dismiss-keyguard"], check=False, text=True)
+        if restart:
+            self._cmd(["shell", "am", "force-stop", PKG], check=False, text=True)
+            time.sleep(1)
+        self._cmd(
+            [
+                "shell",
+                "monkey",
+                "-p",
+                PKG,
+                "-c",
+                "android.intent.category.LAUNCHER",
+                "1",
+            ],
+            check=False,
+            text=True,
+        )
+        self.log("等待游戏启动")
+        deadline = time.time() + 240
+        while time.time() < deadline:
+            res = self.read()
+            if "开始旅程" in res.text:
+                self.log("点击开始旅程")
+                self.tap(1400, 958, wait=3)
+                time.sleep(12)
+                continue
+            if "UID" in res.text:
+                self.log("游戏已进入可操作界面")
+                return
+            if "发生错误" in res.text or ("更新" in res.text and "确认" in res.text):
+                self.need_human("游戏启动时出现更新/错误弹窗，需要手动处理")
+            time.sleep(6)
+        self.need_human("等待游戏启动超时，需要人工检查登录/更新/网络")
+
+    def to_main_menu(self, timeout: float = 300) -> bool:
+        """从已知界面返回主菜单。遇到未知界面或需要选择的弹窗，不猜测、不点击，直接通知。"""
+        deadline = time.time() + timeout
+        unknown_since = None
+        while time.time() < deadline:
+            res = self.read()
+            t = res.text
+            # 已经是主菜单
+            if (
+                "家园中枢" in t
+                and "成就" in t
+                and ("任务" in t or "编队" in t)
+                and "建筑管理" not in t
+            ):
+                self.log("已到主菜单")
+                return True
+
+            # 恢复体力弹窗：只按取消，绝不能误点购买
+            if "恢复原初之流" in t:
+                if "取消" in t:
+                    self.click_text(res, "取消", exact=True, wait=1.5)
+                    continue
+                self.need_human("恢复原初之流界面没有找到取消按钮")
+
+            # 宝箱结算必须由玩家选择倍率；脚本不会在这里猜
+            if "领取结算" in t or "不领取结算" in t or "可能获得的奖励如下" in t:
+                self.need_human("宝箱结算界面还没有处理，需要你选择领取倍率")
+
+            # 奖励预览、获得弹窗
+            if "奖励预览" in t:
+                self.tap(600, 300, wait=1.0)
+                continue
+            if "点击下方空白处关闭" in t:
+                self.tap(1400, 1000, wait=1.0)
+                continue
+
+            # 种子仓库/耕作小屋/家园中枢/活跃/关卡/委托/活动
+            if "种子仓库" in t:
+                self.tap(*X_CLOSE, wait=1.5)
+                continue
+            if "耕作小屋" in t and "种子管理" in t:
+                self.tap(2588, 75, wait=1.5)
+                continue
+            if "建筑管理" in t and "家园中枢" in t:
+                self.tap(*HOME_HUB_X, wait=1.5)
+                continue
+            if "日常活跃" in t or "周常活跃" in t:
+                self.tap(*X_CLOSE, wait=1.5)
+                continue
+            if "基础材料" in t and "单人挑战" in t:
+                self.tap(*X_CLOSE, wait=1.5)
+                continue
+            if "地区委托" in t and "星协集会" in t:
+                self.tap(*X_CLOSE, wait=1.5)
+                continue
+            if "观测前瞻" in t or "启行福利指南" in t or "新露的赠礼" in t:
+                self.tap(*X_CLOSE, wait=1.5)
+                continue
+
+            # 战斗结算页：只是点返回，不涉及倍率和体力
+            if ("返回" in t and ("再次挑战" in t or "结算" in t)) or "ATTLERESULTS" in t:
+                item = res.find_one("返回")
+                if item:
+                    self.tap(item.cx, item.cy, wait=2.0)
+                    continue
+                self.need_human("战斗结算页找不到返回按钮")
+
+            # 商店/栗栗花交互：都是已知界面，先关商店再关对话
+            if "对话" in t and "栗栗花小铺" in t:
+                self.log("关闭栗栗花对话菜单")
+                self.press_back()
+                time.sleep(1)
+                continue
+            if "全部购买" in t or "本日限购" in t or ("栗栗花小铺" in t and "对话" not in t and "栗栗花" not in t):
+                self.log("关闭种子小铺")
+                self.tap(*X_CLOSE, wait=1.5)
+                continue
+
+            # 家园确认框
+            if "是否要离开家园" in t:
+                if not self.click_text(res, "确认", wait=1.0):
+                    self.need_human("离开家园确认框找不到确认按钮")
+                time.sleep(15)
+                continue
+            if "是否要进入家园" in t:
+                if "取消" in t:
+                    self.click_text(res, "取消", wait=1.0)
+                    continue
+                self.need_human("进入家园确认框未处理")
+
+            # 家园 3D 场景：点房子图标离开
+            if "星临者的家园" in t and "耕作模式" in t:
+                self.log("离开家园场景")
+                self.tap(*SCENE_LEAVE_HOUSE, wait=1.5)
+                continue
+
+            # 战斗过程中（包括“打开宝箱，领取任务奖励”）脚本不接管，交给玩家
+            if "UID" in t and any(k in t for k in ("挑战目标", "击败敌人", "自动战斗中")):
+                self.need_human("当前仍在战斗中，脚本已停手")
+            # 主世界 HUD
+            if "UID" in t and "星临者的家园" in t and "耕作模式" not in t:
+                self.log("从主世界打开主菜单")
+                self.tap(*MENU_SPIRAL, wait=1.8)
+                continue
+            if "UID" in t and "星临者的家园" not in t:
+                # 世界 HUD 的另一种画面（不在家园时）
+                self.log("从主世界打开主菜单")
+                self.tap(*MENU_SPIRAL, wait=1.8)
+                continue
+
+            # 标题界面
+            if "开始旅程" in t:
+                self.tap(1400, 958, wait=3)
+                time.sleep(10)
+                continue
+
+            # 加载中、黑屏、转场等：只等待读取，绝不按键
+            if unknown_since is None:
+                unknown_since = time.time()
+                self.log("界面暂未识别，等待中（不做任何操作）")
+            elif time.time() - unknown_since > 180:
+                self.need_human("界面无法识别，脚本已停手")
+            time.sleep(2)
+        self.need_human("返回主菜单超时，脚本已停手")
+        return False
+
+    # ------------------------------------------------------------------ home
+    def claim_home(self):
+        self.log("===== 家园收取 =====")
+        self.to_main_menu()
+        self.set_step("打开家园中枢")
+        res = self.read()
+        self.click_required(res, "家园中枢", wait=2.0)
+        res = self.wait_until(
+            lambda r: r.has("建筑管理") and r.has("家园中枢"), timeout=20, desc="家园中枢"
+        )
+        if not (res.has("建筑管理") and res.has("家园中枢")):
+            self.need_human("进入家园中枢失败")
+        # 收取两个篮子
+        for name, pos in (("主篮子", HUB_BASKET), ("牧场篮子", HUB_RANCH_BASKET)):
+            self.set_step(f"点击{name}")
+            self.log(f"点击{name}")
+            self.tap(*pos, wait=2.0)
+            self.dismiss_reward()
+            time.sleep(1.0)
+        self.set_step("返回主菜单")
+        self.tap(*X_CLOSE, wait=2.0)
+        self.dismiss_reward()
+        res = self.wait_until(lambda r: r.has("家园中枢") and r.has("成就"), timeout=15, desc="主菜单")
+        if not (res.has("家园中枢") and res.has("成就")):
+            self.need_human("家园收取后没有回到主菜单")
+
+    # ------------------------------------------------------------------ seeds
+    def _find_seed_card(self, res: OcrResult, word: str):
+        # 只找店铺左侧的卡片名称，避免误点右侧详情
+        candidates = [
+            i
+            for i in res.find_all(word)
+            if i.cx < 1100 and 250 < i.cy < 1150
+        ]
+        if not candidates:
+            return None
+        candidates.sort(key=lambda i: (i.cy, i.cx))
+        return candidates[0]
+
+    def _shop_menu_from_ocr(self, res: OcrResult) -> bool:
+        """识别互动菜单并点“栗栗花小铺”。
+
+        菜单一般有三行：对话 / 栗栗花小铺 / 栗栗花。OCR 经常识别不到“对话”，
+        所以用“栗栗花小铺”和它下方约 60~130px 的“栗栗花”来确认是菜单而不是头顶名牌。
+        """
+        top = [
+            it for it in res.find_all("栗栗花小铺") if it.cx > 1450
+        ]
+        bottoms = [it for it in res.find_all("栗栗花") if it.cx > 1450]
+        if not top or not bottoms:
+            return False
+        candidates = []
+        for t in top:
+            for b in bottoms:
+                if abs(t.cx - b.cx) <= 220 and 55 <= b.cy - t.cy <= 135:
+                    candidates.append((t, b))
+                    break
+        if not candidates:
+            # 有“对话”时无条件按菜单处理
+            if res.find_one("对话", exact=True):
+                candidates = [(t, None) for t in top]
+        if not candidates:
+            return False
+        # 优先选最靠下的那组（菜单通常比头顶名牌低）
+        t, _ = max(candidates, key=lambda pair: pair[0].cy)
+        self.log(f"点击小铺菜单 @({t.cx},{t.cy})")
+        self.tap(t.cx, t.cy, wait=3)
+        return True
+
+    def _open_shop(self):
+        """从家园入口沿路稍偏右走，接到对话菜单后点“栗栗花小铺”。"""
+        def shop_open(r):
+            return ("本日限购" in r.text or "批量购买" in r.text or "全部购买" in r.text) and (
+                "栗栗花小铺" in r.text
+            )
+
+        for attempt in range(7):
+            res = self.read()
+            if shop_open(res):
+                self.log("栗栗花小铺已打开")
+                return True
+            if self._shop_menu_from_ocr(res):
+                continue
+            self.log(f"向栗栗花方向走（{attempt + 1}/7）")
+            self.swipe(450, 930, 540, 810, 600, wait=1.0)
+        # 已到附近但角度不好时，转一圈视角找对话菜单
+        for _ in range(8):
+            res = self.read()
+            if shop_open(res):
+                self.log("栗栗花小铺已打开")
+                return True
+            if self._shop_menu_from_ocr(res):
+                time.sleep(2)
+                continue
+            self.swipe(1400, 600, 1650, 600, 300, wait=0.8)
+        self.need_human("没有找到/打开栗栗花小铺，角色位置或对话菜单不对")
+        return False
+
+    def _shop_scroll_top(self):
+        """小步回滚到顶部，避免一次滑得太狠越过目标卡片。"""
+        for _ in range(16):
+            self.swipe(500, 420, 500, 620, 350, wait=0.25)
+
+    def _shop_list_sig(self, image):
+        import cv2
+        h, w = image.shape[:2]
+        crop = image[int(280*h/1260):int(1160*h/1260), int(160*w/2800):int(1080*w/2800)]
+        gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY)
+        return cv2.resize(gray, (80, 120))
+
+    def _shop_find_seed_visible(self, word: str):
+        """小步往下找，列表不动就掉头往上找，避免反复扫同一个位置。"""
+        import cv2
+        prev = None
+        for _ in range(22):
+            res = self.read()
+            card = self._find_seed_card(res, word)
+            if card is not None and 250 < card.cy <= 860:
+                return res, card
+            sig = self._shop_list_sig(res.image)
+            if prev is not None and float(cv2.absdiff(prev, sig).mean()) < 2.0:
+                break
+            prev = sig
+            self.swipe(500, 620, 500, 470, 400, wait=0.7)
+        prev = None
+        for _ in range(18):
+            res = self.read()
+            card = self._find_seed_card(res, word)
+            if card is not None and 250 < card.cy <= 860:
+                return res, card
+            sig = self._shop_list_sig(res.image)
+            if prev is not None and float(cv2.absdiff(prev, sig).mean()) < 2.0:
+                break
+            prev = sig
+            self.swipe(500, 470, 500, 620, 400, wait=0.7)
+        return None, None
+
+    def _shop_scroll_to(self, word: str):
+        return self._shop_find_seed_visible(word)
+
+    def _card_sold_out(self, res: OcrResult, card: OcrItem) -> bool:
+        for sold in res.find_all("售罄"):
+            if abs(sold.cx - card.cx) <= 170 and card.cy - 260 <= sold.cy <= card.cy + 80:
+                return True
+        return False
+
+    def _seed_limit_zero(self, res: OcrResult) -> bool:
+        """本日/永久限购显示为 0 时（部分售罄卡片没有“售罄”文字）也视为售罄。"""
+        return re.search(r"限购\s*[:：]?\s*0(?:\D|$)", res.text) is not None
+
+    def _shop_buy(self, word: str, card: OcrItem | None = None) -> bool:
+        res = self.read()
+        if card is None:
+            card = self._find_seed_card(res, word)
+        if card is None:
+            self.need_human(f"商店里找不到「{word}」卡片")
+        if self._card_sold_out(res, card):
+            self.log(f"「{word}」今天已售罄，跳过")
+            return False
+        self.log(f"选择种子卡「{word}」")
+        # 点图标中部，不要点到卡片下沿或购买切换条。
+        tap_y = min(1060, card.cy + 80)
+        self.tap(card.cx, tap_y, wait=1.4)
+        res = self.read()
+        def panel_has_word(r):
+            return any(word in it.text for it in r.items if it.cx > 1200)
+        if not panel_has_word(res):
+            # 部分页面点击文字区域不会选中，再点一次图标中心
+            self.tap(card.cx, tap_y, wait=1.4)
+            res = self.read()
+        if not panel_has_word(res):
+            if "售罄" in res.text or self._seed_limit_zero(res):
+                self.log(f"「{word}」已售罄，跳过")
+                return False
+            self.need_human(f"点击「{word}」后没有出现对应购买面板")
+        panel_text = res.text
+        if "全部购买" not in panel_text:
+            # 售罄/限购为 0 时详情页仍会打开，但购买按钮消失；OCR 对“0”和“售罄”都不稳定。
+            self.log(f"「{word}」没有购买按钮（已售罄或限购为0），跳过")
+            return False
+        # 选最大限购
+        self.tap(*SHOP_MAX, wait=0.8)
+        res = self.read()
+        if "全部购买" not in res.text or not panel_has_word(res):
+            self.need_human(f"设置「{word}」最大数量后购买面板异常")
+        self.log(f"购买 {word}（当天限购）")
+        self.tap(*SHOP_BUY_ALL, wait=2.0)
+        time.sleep(1)
+        res = self.read()
+        if "获得" not in res.text and "点击下方空白处关闭" not in res.text:
+            self.need_human(f"购买「{word}」后没有出现获得奖励界面，无法确认购买成功")
+        self.dismiss_reward()
+        self.log(f"「{word}」购买完成")
+        return True
+
+    def buy_seeds(self):
+        self.log("===== 栗栗花小铺买种子 =====")
+        self.to_main_menu()
+        self.set_step("进入家园")
+        # 主菜单如果是在家园场景里打开的，点“家园”会弹“是否要离开家园”。
+        # 遇到这种状态先确认离开，回到主世界主菜单，再重新点“家园”进入。
+        for attempt in range(3):
+            res = self.read()
+            home_btn = res.find_one("家园", region=(1050, 1100, 1400, 1250))
+            if home_btn is None:
+                self.need_human("主菜单找不到「家园」入口")
+            self.tap(home_btn.cx, home_btn.cy, wait=2.0)
+            res = self.wait_until(
+                lambda r: r.has("是否要进入家园") or r.has("是否要离开家园"),
+                timeout=15,
+                desc="进入家园确认",
+            )
+            if res.has("是否要进入家园"):
+                self.click_required(res, "确认", wait=1.0)
+                break
+            if res.has("是否要离开家园"):
+                self.log("当前已经在家园里，先确认离开，再重新进入")
+                self.click_required(res, "确认", wait=1.0)
+                time.sleep(15)
+                self.to_main_menu()
+                continue
+            self.need_human("没有出现「是否要进入家园」确认框")
+        else:
+            self.need_human("反复尝试仍无法进入家园")
+        self.log("等待家园加载")
+        self.set_step("等待家园加载")
+        res = self.wait_until(
+            lambda r: r.has("耕作模式") and r.has("星临者的家园"),
+            timeout=70,
+            interval=3,
+            desc="家园加载",
+        )
+        if not (res.has("耕作模式") and res.has("星临者的家园")):
+            self.need_human("家园场景没有加载完成")
+        time.sleep(2)
+        self.set_step("寻找并打开栗栗花小铺")
+        self._open_shop()
+        # 两个种子都从顶部小步往下找，卡片完整露出后再买。
+        self.set_step("购买金麦种子")
+        self._shop_scroll_top()
+        res, gold_card = self._shop_find_seed_visible("金麦种子")
+        if gold_card is None:
+            self.need_human("找不到金麦种子卡片")
+        self._shop_buy("金麦种子", gold_card)
+
+        self.set_step("购买月麻种子")
+        res, month_card = self._shop_find_seed_visible("月麻种子")
+        if month_card is None:
+            self.need_human("找不到月麻种子卡片")
+        self._shop_buy("月麻种子", month_card)
+        self.set_step("离开家园并返回主菜单")
+        self.to_main_menu()
+
+    def _seed_queue_month_index(self, image):
+        """根据蓝色花/蓝色种子像素定位月麻所在的队列格（0-11），没有则返回 None。"""
+        try:
+            import cv2
+        except Exception:
+            return None
+        hsv = cv2.cvtColor(image, cv2.COLOR_RGB2HSV)
+        h, w = hsv.shape[:2]
+        for idx, (x, y) in enumerate(SEED_QUEUE_SLOTS):
+            x1 = max(0, int(x * w / 2800) - 100)
+            x2 = min(w, int(x * w / 2800) + 100)
+            y1 = max(0, int(y * h / 1260) - 90)
+            y2 = min(h, int(y * h / 1260) + 90)
+            crop = hsv[y1:y2, x1:x2]
+            mask = (
+                (crop[:, :, 0] >= 80)
+                & (crop[:, :, 0] <= 120)
+                & (crop[:, :, 1] > 70)
+                & (crop[:, :, 2] > 70)
+            )
+            if int(mask.sum()) > 700:
+                return idx
+        return None
+
+    def _inventory_month_hit(self, image):
+        """在背包横条里找蓝色月麻图标，返回其中心坐标（参考分辨率），找不到返回 None。"""
+        try:
+            import cv2
+        except Exception:
+            return None
+        hsv = cv2.cvtColor(image, cv2.COLOR_RGB2HSV)
+        h, w = hsv.shape[:2]
+        x0 = int(340 * w / 2800)
+        x1 = int(2460 * w / 2800)
+        y0 = int(810 * h / 1260)
+        y1 = int(1195 * h / 1260)
+        crop = hsv[y0:y1, x0:x1]
+        mask = (
+            (crop[:, :, 0] >= 80)
+            & (crop[:, :, 0] <= 120)
+            & (crop[:, :, 1] > 70)
+            & (crop[:, :, 2] > 70)
+        ).astype("uint8")
+        count, labels, stats, centers = cv2.connectedComponentsWithStats(mask, 8)
+        best = None
+        for i in range(1, count):
+            x, y, cw, ch, area = stats[i]
+            if area >= 500 and ch >= 24 and cw >= 24:
+                if best is None or area > best[0]:
+                    best = (area, centers[i][0] + x0, centers[i][1] + y0)
+        if best is None:
+            return None
+        return int(best[1]), int(best[2])
+
+    def _inventory_strip_sig(self, image):
+        import cv2
+        h, w = image.shape[:2]
+        strip = image[int(820*h/1260):int(1185*h/1260), int(350*w/2800):int(2400*w/2800)]
+        return cv2.resize(strip, (120, 40))
+
+    def _inventory_wait_stable(self):
+        """等横向滚动停下来，避免截图时月麻在这个位置、手指按下去时它已经滑走。"""
+        import cv2
+        prev = None
+        for _ in range(10):
+            image = self.screenshot()
+            sig = self._inventory_strip_sig(image)
+            if prev is not None and float(cv2.absdiff(prev, sig).mean()) < 1.2:
+                return
+            prev = sig
+            time.sleep(0.35)
+
+    def _inventory_find_month(self):
+        """大滑步翻背包横条，寻找月麻。返回 (x, y) 或 None。"""
+        import cv2
+        # 先回到最左端。背包横条需要较大的滑动距离才会翻动。
+        for _ in range(4):
+            self.swipe(700, 1180, 2200, 1180, 500, wait=0.45)
+        prev = None
+        for step in range(9):
+            self._inventory_wait_stable()
+            image = self.screenshot()
+            hit = self._inventory_month_hit(image)
+            if hit is not None:
+                # 再确认一次位置没变，才交给长按拖动。
+                time.sleep(0.4)
+                image2 = self.screenshot()
+                hit2 = self._inventory_month_hit(image2)
+                if hit2 is not None and abs(hit2[0] - hit[0]) <= 25 and abs(hit2[1] - hit[1]) <= 25:
+                    self.log(f"背包里找到月麻 @({hit2[0]},{hit2[1]})")
+                    return hit2
+                continue
+            small = self._inventory_strip_sig(image)
+            if prev is not None:
+                diff = float(cv2.absdiff(prev, small).mean())
+                if diff < 1.5:
+                    break
+            prev = small
+            self.swipe(2100, 1180, 600, 1180, 500, wait=0.6)
+        return None
+
+    def _seed_queue_empty_indices(self, res):
+        """从 OCR 的「待添加」标签定位队列空格（0-11）。"""
+        found = set()
+        for it in res.find_all("待添加", region=(760, 450, 2070, 800)):
+            col = min(range(len(SEED_QUEUE_COLS)), key=lambda c: abs(it.cx - SEED_QUEUE_COLS[c]))
+            if abs(it.cx - SEED_QUEUE_COLS[col]) > 150:
+                continue
+            row = 0 if it.cy < 620 else 1
+            found.add(row * len(SEED_QUEUE_COLS) + col)
+        return sorted(found)
+
+    def _inventory_go_left(self):
+        # 背包横条需要较大的滑动距离。多滑几次，确保回到最左。
+        for _ in range(5):
+            self.swipe(700, 1180, 2200, 1180, 500, wait=0.4)
+        time.sleep(0.3)
+        self._inventory_wait_stable()
+
+    def _inventory_drag_leftmost_to_queue(self, target_idx: int):
+        """重置到最左后，把第一张种子卡拉到队列目标格。"""
+        self._inventory_go_left()
+        tx, ty = SEED_QUEUE_SLOTS[target_idx]
+        self.long_press_drag(497, 1070, tx, ty, hold_ms=1000, move_ms=800, wait=1.0)
+        time.sleep(1.0)
+
+    def deposit_seeds(self):
+        self.log("===== 种子入库 =====")
+        self.to_main_menu()
+        self.set_step("打开家园中枢")
+        res = self.read()
+        self.click_required(res, "家园中枢", wait=2.0)
+        res = self.wait_until(lambda r: r.has("建筑管理"), timeout=20, desc="家园中枢")
+        if not res.has("建筑管理"):
+            self.need_human("进入家园中枢失败")
+        self.set_step("打开耕作小屋")
+        res = self.read()
+        self.click_required(res, "耕作小屋", wait=2.0)
+        res = self.wait_until(lambda r: r.has("种子管理"), timeout=20, desc="耕作小屋")
+        if not res.has("种子管理"):
+            self.need_human("进入耕作小屋失败")
+        self.set_step("打开种子仓库")
+        res = self.read()
+        self.click_required(res, "种子管理", wait=2.0)
+        res = self.wait_until(lambda r: r.has("种子仓库"), timeout=20, desc="种子仓库")
+        if not res.has("种子仓库"):
+            self.need_human("打开种子仓库失败")
+        # 不再点“一键添加”：长按拖动队列里的月麻，先把它放到第 1 格。
+        self.set_step("长按拖动月麻到第1格")
+        time.sleep(2)
+        image = self.screenshot()
+        month_index = self._seed_queue_month_index(image)
+        if month_index == 0:
+            self.log("月麻已经在第 1 格")
+        elif month_index is not None:
+            self.log(f"月麻当前在第 {month_index + 1} 格，长按拖到第 1 格")
+            sx, sy = SEED_QUEUE_SLOTS[month_index]
+            tx, ty = SEED_QUEUE_SLOTS[0]
+            self.long_press_drag(sx, sy, tx, ty, hold_ms=1000, move_ms=800, wait=1.2)
+            time.sleep(1.5)
+            image = self.screenshot()
+            if self._seed_queue_month_index(image) != 0:
+                self.need_human("长按拖动后，月麻没有到第 1 格")
+            self.log("月麻已通过长按拖动到第 1 格")
+        else:
+            self.log("队列里没有月麻，去背包里找")
+            source = self._inventory_find_month()
+            if source is None:
+                self.need_human("背包里找不到月麻种子")
+            tx, ty = SEED_QUEUE_SLOTS[0]
+            self.long_press_drag(source[0], source[1], tx, ty, hold_ms=1000, move_ms=800, wait=1.2)
+            time.sleep(1.5)
+            image = self.screenshot()
+            if self._seed_queue_month_index(image) != 0:
+                self.need_human("从背包长按拖动月麻后，它没有到第 1 格")
+            self.log("已从背包把月麻长按拖到第 1 格")
+        # 月麻已在第 1 格。当前背包只有一张小麦卡，先把它拖进队列第 2 格。
+        self.set_step("把背包里的小麦放进队列")
+        res = self.read()
+        empties = self._seed_queue_empty_indices(res)
+        if not empties:
+            self.need_human("队列已经满了，没地方放小麦")
+        target = empties[0]
+        self.log(f"背包里的小麦准备放到第 {target + 1} 格")
+        self._inventory_drag_leftmost_to_queue(target)
+        res = self.read()
+        if target in self._seed_queue_empty_indices(res):
+            self.need_human("从背包长按拖动小麦后，它没有进队列")
+        self.log(f"小麦已放进第 {target + 1} 格")
+
+        # 剩余空格随便用背包里的种子补满。
+        self.set_step("把剩余空格补满")
+        filled = 1
+        for _ in range(12):
+            res = self.read()
+            empties = self._seed_queue_empty_indices(res)
+            if not empties:
+                break
+            target = empties[0]
+            self.log(f"补充第 {target + 1} 格（当前还剩 {len(empties)} 个空格）")
+            self._inventory_drag_leftmost_to_queue(target)
+            res = self.read()
+            if target in self._seed_queue_empty_indices(res):
+                self.need_human(f"拖动补种后，第 {target + 1} 格仍为空")
+            filled += 1
+        res = self.read()
+        remaining = self._seed_queue_empty_indices(res)
+        if remaining:
+            self.need_human(f"种子队列仍有 {len(remaining)} 个空格没补齐")
+        self.log(f"种子队列补位完成，共操作 {filled} 次")
+        time.sleep(1.0)
+        self.set_step("返回主菜单")
+        self.tap(*X_CLOSE, wait=1.5)
+        time.sleep(1)
+        self.to_main_menu()
+
+    # ------------------------------------------------------------------ commissions
+    def _read_stamina(self, res: OcrResult) -> Optional[int]:
+        for item in res.items:
+            m = re.search(r"(\d{1,3})\s*/\s*(\d{2,4})", item.text)
+            if m:
+                return int(m.group(1))
+        # 有时 OCR 会拆开
+        joined = res.text
+        m = re.search(r"(\d{1,3})\s*/\s*(\d{2,4})", joined)
+        if m:
+            return int(m.group(1))
+        return None
+
+    def _open_commission_stage(self):
+        self.to_main_menu()
+        res = self.read()
+        if not self.click_text(res, "委托", exact=True, region=(2100, 800, 2600, 1100), wait=2):
+            self.need_human("主菜单找不到「委托」入口")
+        res = self.wait_until(
+            lambda r: r.has("地区委托") and r.has("星协集会"), timeout=60, desc="委托页"
+        )
+        if not (res.has("地区委托") and res.has("星协集会")):
+            self.need_human("没有打开委托页面")
+        # 页面动画/OCR 有一瞬间可能还没读到「日常委托」，重新等到它出现再点。
+        res = self.wait_until(
+            lambda r: r.has("日常委托"), timeout=30, interval=1.5, desc="日常委托入口"
+        )
+        if not res.has("日常委托"):
+            self.need_human("找不到「日常委托」")
+        self.click_required(res, "日常委托", wait=2.0)
+        res = self.wait_until(
+            lambda r: r.has("基础材料") and r.has("单人挑战"), timeout=90, desc="日常委托"
+        )
+        if not (res.has("基础材料") and res.has("单人挑战")):
+            self.need_human("没有打开日常委托关卡页")
+        # 确保在「基础材料」「结晶萃取」「难度 IV」
+        self.click_required(res, "基础材料", exact=True, wait=1.0)
+        self.tap(*STAGE_CRYSTAL, wait=1.5)
+        self.tap(*STAGE_DIFFICULTY_4, wait=1.0)
+        res = self.read()
+        if "结晶萃取" not in res.text or "单人挑战" not in res.text:
+            self.need_human("没有选中结晶萃取关卡")
+        return res
+
+    @staticmethod
+    def _chest_multiplier(res: OcrResult):
+        """从宝箱弹窗读取当前领取倍率，例如 消耗 1 倍领取。"""
+        for it in res.items:
+            compact = re.sub(r"\s+", "", it.text)
+            if "倍" not in compact or ("领取" not in compact and "消耗" not in compact):
+                continue
+            compact = compact.replace("l", "1").replace("I", "1").replace("|", "1")
+            m = re.search(r"(\d)\s*倍", compact)
+            if m:
+                return int(m.group(1)), it
+        return None, None
+
+    def _is_chest_popup(self, res: OcrResult) -> bool:
+        t = res.text
+        return "领取结算" in t or "不领取结算" in t or "可能获得的奖励如下" in t
+
+    def _claim_chest_popup(self, target: int) -> bool:
+        """在打开宝箱的领取界面上，把倍率设成目标倍率并领取结算。
+
+        目标只会是 3 或 1：体力够三倍就三倍，否则一倍；绝不接受 2 倍。
+        任何一步无法确认时只通知并停止，不替玩家做别的选择。
+        """
+        res = self.read()
+        actual, label = self._chest_multiplier(res)
+        if actual is None or label is None:
+            self.need_human("宝箱界面没有读到领取倍率（当前画面或文字识别异常）")
+        if actual != target:
+            for _ in range(2):
+                label_item = self._chest_multiplier(res)[1]
+                if label_item is None:
+                    break
+                self.tap(label_item.cx, label_item.cy, wait=1.0)
+                res = self.read()
+                options = []
+                for it in res.items:
+                    compact = re.sub(r"\s+", "", it.text)
+                    compact = compact.replace("l", "1").replace("I", "1").replace("|", "1")
+                    m = re.search(r"(\d)\s*倍", compact)
+                    if m and int(m.group(1)) == target:
+                        options.append(it)
+                if not options:
+                    self.log(f"倍率下拉里没看到 {target} 倍选项")
+                    break
+                opt = min(options, key=lambda i: abs(i.cx - label_item.cx) + abs(i.cy - label_item.cy))
+                self.log(f"选择 {target} 倍领取")
+                self.tap(opt.cx, opt.cy, wait=1.2)
+                res = self.read()
+                actual, label = self._chest_multiplier(res)
+                if actual == target:
+                    break
+        # 三倍领取不可用时按用户要求降级一倍，但绝不接受两倍
+        if actual != target and target == 3:
+            self.log("三倍领取不可用，改为尝试一倍领取")
+            target = 1
+            res = self.read()
+            actual, label = self._chest_multiplier(res)
+            if actual != target and label is not None:
+                self.tap(label.cx, label.cy, wait=1.0)
+                res = self.read()
+                options = []
+                for it in res.items:
+                    compact = re.sub(r"\s+", "", it.text)
+                    compact = compact.replace("l", "1").replace("I", "1").replace("|", "1")
+                    m = re.search(r"(\d)\s*倍", compact)
+                    if m and int(m.group(1)) == 1:
+                        options.append(it)
+                if options:
+                    opt = min(options, key=lambda i: abs(i.cx - label.cx) + abs(i.cy - label.cy))
+                    self.tap(opt.cx, opt.cy, wait=1.2)
+                    res = self.read()
+                    actual, label = self._chest_multiplier(res)
+        if actual != target:
+            self.need_human(
+                f"宝箱领取倍率没有设成 {target} 倍（当前 {actual if actual is not None else '?'}）"
+            )
+        claim = res.find_one("领取结算")
+        if claim is None:
+            self.need_human("宝箱领取界面找不到「领取结算」按钮")
+        self.log(f"按 {target} 倍领取结算")
+        self.tap(claim.cx, claim.cy, wait=2.0)
+        time.sleep(1)
+        return True
+
+    def _start_one_fight(self, multiplier: int = 1) -> bool:
+        # 已经在关卡选择页
+        res = self.read()
+        if not res.has("单人挑战"):
+            res = self._open_commission_stage()
+        if not res.has("单人挑战"):
+            self.need_human("进入日常委托关卡页失败")
+        self.set_step("单人挑战")
+        self.tap(*STAGE_SINGLE, wait=2.5)
+        res = self.read()
+        if not res.has("开始委托"):
+            self.need_human("没有出现「开始委托」，可能是体力不足或前端弹窗")
+        item = res.find_one("开始委托")
+        self.log(f"点击开始委托 @({item.cx},{item.cy})")
+        self.tap(item.cx, item.cy, wait=2.0)
+        # 等待进入关卡
+        res = self.wait_until(
+            lambda r: r.has("挑战目标")
+            or r.has("击败敌人")
+            or r.has("前往调查")
+            or r.has("自动战斗中"),
+            timeout=60,
+            interval=2,
+            desc="进入关卡",
+        )
+        if not (
+            res.has("挑战目标")
+            or res.has("击败敌人")
+            or res.has("前往调查")
+            or res.has("自动战斗中")
+        ):
+            self.need_human("没有进入关卡")
+        # 点右上角自动战斗。自动战斗会跨关卡保留，先确认是否已经开着。
+        res = self.read()
+        if not res.has("自动战斗中"):
+            for _ in range(3):
+                self.tap(*AUTO_BATTLE, wait=1.5)
+                res = self.read()
+                if res.has("自动战斗中"):
+                    break
+                # 按一次没亮就再按一次（有时第一下只是打开/关闭没生效）
+                time.sleep(0.5)
+        # 等待结算
+        if res.has("自动战斗中"):
+            self.log("自动战斗已开启，等待结算")
+        else:
+            self.need_human("没有确认到「自动战斗中」，自动战斗未开启")
+        self.set_step("自动战斗进行中")
+        self.log("自动战斗开始，等待结算")
+        deadline = time.time() + 360
+        result = None
+        chest_done = False
+        while time.time() < deadline:
+            time.sleep(3)
+            res = self.read()
+            # 自动战斗结束后，游戏会弹出“打开宝箱”的结算界面。
+            # 在这里把倍率设成 3 或 1，再点“领取结算”，不能依赖游戏自动扣体力。
+            if self._is_chest_popup(res):
+                if not chest_done:
+                    self.set_step("领取宝箱结算")
+                    if not self._claim_chest_popup(multiplier):
+                        self.need_human("宝箱未领取")
+                    chest_done = True
+                    time.sleep(1)
+                continue
+            if chest_done and any(t in res.text for t in LOOT_POPUP_TEXTS):
+                self.dismiss_reward()
+                continue
+            if res.has("返回") and (res.has("再次挑战") or res.has("结算")):
+                result = res
+                break
+            if res.has("再次挑战") and res.has("时间"):
+                result = res
+                break
+            if res.has("挑战失败") or res.has("战斗失败"):
+                self.need_human("战斗失败，需要人工处理")
+        if result is None:
+            self.need_human("等待战斗结算超时")
+        self.log("战斗结算完成")
+        # 点击返回
+        item = result.find_one("返回")
+        if not item:
+            self.need_human("战斗结算页找不到返回按钮")
+        self.tap(item.cx, item.cy, wait=2.0)
+        res = self.wait_until(
+            lambda r: r.has("单人挑战") or r.has("基础材料"), timeout=180, interval=2, desc="返回关卡页"
+        )
+        if not (res.has("单人挑战") or res.has("基础材料")):
+            self.need_human("战斗结束后没有回到日常委托关卡页")
+        return True
+
+    def _close_stamina_dialog(self):
+        """关闭恢复原初之流界面；只按取消，不碰红色秘虹晶和购买。"""
+        res = self.read()
+        if "恢复原初之流" not in res.text:
+            return
+        if not self.click_text(res, "取消", exact=True):
+            self.need_human("恢复原初之流界面找不到取消按钮")
+
+    def _recover_stamina_with_drop(self) -> bool:
+        """用左侧的凝萃原初水滴恢复 60 体力；没有就停手通知，绝不使用秘虹晶。"""
+        res = self.read()
+        before = self._read_stamina(res)
+        if before is None:
+            self.need_human("恢复体力前读不到当前体力")
+        self.set_step("恢复体力")
+        self.tap(2480, 69, wait=2.0)
+        res = self.read()
+        if "恢复原初之流" not in res.text:
+            self.need_human("没有打开恢复原初之流界面")
+        # 没有可用的凝萃原初水滴：取消弹窗，结束清体力，去下一项（绝不买红色秘虹晶）。
+        if "凝萃原初水滴" not in res.text or "秘虹晶" in res.text or "购买" in res.text:
+            self.log("没有可用的凝萃原初水滴，关闭恢复弹窗；不再停手，转下一项")
+            if "恢复原初之流" in res.text:
+                self._close_stamina_dialog()
+            return False
+        # 对话框里的“使用”会打开道具详情
+        use1 = res.find_one("使用", exact=True, region=(1600, 850, 2300, 1000))
+        if not use1:
+            self.need_human("恢复界面找不到凝萃原初水滴的「使用」按钮")
+        self.tap(use1.cx, use1.cy, wait=2.0)
+        res = self.wait_until(
+            lambda r: "拥有数量" in r.text and "凝萃原初水滴" in r.text,
+            timeout=10,
+            interval=1.5,
+            desc="凝萃原初水滴详情",
+        )
+        if not ("拥有数量" in res.text and "凝萃原初水滴" in res.text):
+            self.need_human("没有进入凝萃原初水滴详情，脚本停手以避免误用秘虹晶")
+        # 详情界面的“使用”才真正消耗 1 个并恢复 60
+        use2 = res.find_one("使用", exact=True, region=(1500, 750, 2400, 1000))
+        if not use2:
+            self.need_human("凝萃原初水滴详情页找不到「使用」按钮")
+        self.log("使用 1 个凝萃原初水滴")
+        self.tap(use2.cx, use2.cy, wait=2.0)
+        self.dismiss_reward()
+        time.sleep(1)
+        res = self.read()
+        after = self._read_stamina(res)
+        if after is None or after <= before:
+            self.need_human(
+                f"使用凝萃原初水滴后体力没有增加（{before} -> {after if after is not None else '?'}）"
+            )
+        # 恢复成功后，如果界面又回到恢复弹窗（通常默认选中了红色秘虹晶），只按取消关闭
+        if "恢复原初之流" in res.text:
+            self._close_stamina_dialog()
+        self.log(f"凝萃原初水滴恢复成功: {before} -> {after}")
+        return True
+
+    def clear_stamina(self, max_runs: int = 30):
+        self.log("===== 清体力：日常委托·结晶萃取 =====")
+        self.set_step("打开日常委托")
+        res = self._open_commission_stage()
+        if not res.has("单人挑战"):
+            self.need_human("未进入日常委托关卡页")
+        battles = 0
+        while battles < max_runs:
+            self.set_step(f"第 {battles + 1} 次挑战准备")
+            res = self.read()
+            stamina = self._read_stamina(res)
+            self.log(
+                f"第 {battles + 1} 次挑战准备，当前体力 {stamina if stamina is not None else '?'}"
+            )
+            if stamina is None:
+                self.need_human("读不到当前体力")
+            if stamina < 30:
+                self.set_step("体力不足，恢复体力")
+                self.log("体力不足 30，无法 1 倍领取；尝试用凝萃原初水滴恢复")
+                if not self._recover_stamina_with_drop():
+                    self.log("清体力无法继续（没有凝萃原初水滴），按规则跳到下一项")
+                    self.set_step("清体力结束，转下一项")
+                    break
+                continue
+            # 体力够三倍就三倍，不够三倍就一倍；绝不使用两倍
+            target = 3 if stamina >= 90 else 1
+            self.set_step(f"第 {battles + 1} 次挑战（{target} 倍领取）")
+            self.log(f"本次领取目标：{target} 倍（当前体力 {stamina}）")
+            ok = self._start_one_fight(multiplier=target)
+            if not ok:
+                self.need_human("本次挑战无法开始")
+            battles += 1
+            self.set_step("读取挑战后体力")
+            res = self.read()
+            stamina_after = self._read_stamina(res)
+            self.log(
+                f"第 {battles} 次挑战完成，体力 "
+                f"{stamina_after if stamina_after is not None else '?'}"
+            )
+            if stamina_after is None:
+                self.need_human("挑战结束后读不到体力")
+            time.sleep(1)
+        if battles >= max_runs:
+            res = self.read()
+            stamina = self._read_stamina(res)
+            if stamina is not None and stamina >= 30:
+                self.need_human(f"已达到最大挑战次数 {max_runs}，但体力仍未清完")
+
+    # ------------------------------------------------------------------ activity
+    def _read_activity_points(self) -> int:
+        image = self.screenshot()
+        # 优先用整屏 OCR：左下角的大数字单独裁切再放大时，RapidOCR 反而容易读坏
+        items = self.ocr(image)
+        candidate = []
+        for it in items:
+            if not (600 <= it.cx <= 1100 and 1030 <= it.cy <= 1165):
+                continue
+            text = re.sub(r"\s+", "", it.text)
+            if "/" in text and not re.search(r"\d{1,3}/100", text):
+                continue
+            m = re.search(r"(\d{1,3})(?:/100)?$", text)
+            if m:
+                val = int(m.group(1))
+                if 0 <= val <= 100:
+                    candidate.append((it.cy, it.cx, val))
+        if candidate:
+            candidate.sort()
+            return candidate[0][2]
+        # 备用：匹配 “N/100” 这样的整段文本
+        compact = "".join(i.text for i in items)
+        compact = compact.replace(" ", "")
+        m = re.search(r"(\d{1,3})/100", compact)
+        if m:
+            val = int(m.group(1))
+            if 0 <= val <= 100:
+                return val
+        return 0
+
+    def _activity_scroll_top(self):
+        """任务列表可能停在中间；可领取的任务会排到最上面，先滑回顶部。"""
+        for _ in range(3):
+            self.swipe(1700, 380, 1700, 930, 450, wait=0.8)
+
+    def _claim_visible_activity_tasks(self) -> int:
+        self._activity_scroll_top()
+        claimed = 0
+        for _ in range(12):
+            res = self.read()
+            # 只点任务列表右侧的“领取”按钮
+            claims = [
+                it
+                for it in res.find_all("领取", exact=True)
+                if it.cx > 2100 and it.cy < 1050
+            ]
+            if not claims:
+                break
+            claims.sort(key=lambda i: i.cy)
+            item = claims[0]
+            self.log(f"领取活跃任务奖励 @({item.cx},{item.cy})")
+            self.tap(item.cx, item.cy, wait=1.5)
+            claimed += 1
+            self.dismiss_reward()
+            time.sleep(0.5)
+        return claimed
+
+    def _claim_activity_chests(self, points: int) -> int:
+        claimed = 0
+        # 从 100 往低处点，优先拿到 100 的大宝箱；已领取的宝箱只会弹“奖励预览”，关掉即可
+        for threshold, x, y in reversed(ACTIVITY_CHESTS):
+            if points < threshold:
+                continue
+            res = self.read()
+            if "奖励预览" in res.text:
+                self.tap(600, 300, wait=1.0)
+                res = self.read()
+                if "奖励预览" in res.text:
+                    self.need_human("活跃度奖励预览关不掉")
+            self.set_step(f"点击 {threshold} 活跃度宝箱")
+            self.tap(x, y, wait=1.5)
+            res = self.read()
+            if any(t in res.text for t in LOOT_POPUP_TEXTS):
+                self.log(f"领取 {threshold} 活跃度宝箱")
+                self.dismiss_reward()
+                claimed += 1
+                # 关掉弹窗后确认回到了活跃页面
+                res = self.read()
+                if "日活跃度" not in res.text:
+                    self.need_human(f"领取 {threshold} 活跃度宝箱后没有回到活跃页面")
+            elif "奖励预览" in res.text:
+                # 已经领过，只弹了预览
+                self.tap(600, 300, wait=1.0)
+                res = self.read()
+                if "奖励预览" in res.text:
+                    self.need_human("活跃度奖励预览关不掉")
+            else:
+                self.need_human(f"点击 {threshold} 活跃度宝箱后没有出现奖励，也没有奖励预览")
+            time.sleep(0.5)
+        return claimed
+
+    def _activity_tab(self, tab: str):
+        self.log(f"处理{tab}活跃")
+        self.set_step("打开日常活跃")
+        res = self.read()
+        if not self.click_text(res, "日常活跃", exact=True, wait=1.5):
+            self.need_human("活跃页面找不到「日常活跃」标签")
+        time.sleep(1)
+        self.set_step("领取已完成任务奖励")
+        self._claim_visible_activity_tasks()
+        self.set_step("读取活跃度进度")
+        points = self._read_activity_points()
+        self.log(f"日常活跃度: {points}/100")
+        if points < 100:
+            self.need_human(f"日常活跃度只有 {points}/100，还没有到 100，无法领完奖励")
+        self.set_step("领取活跃度宝箱")
+        self._claim_activity_chests(points)
+
+    def claim_activity(self):
+        self.log("===== 活跃度领取 =====")
+        self.to_main_menu()
+        self.set_step("打开日常活跃")
+        self.tap(*MENU_ACTIVITY, wait=2.0)
+        res = self.wait_until(lambda r: r.has("日常活跃"), timeout=15, desc="活跃度页面")
+        if not res.has("日常活跃"):
+            self.need_human("没有打开活跃度页面")
+        self._activity_tab("日常")
+        # 进度 100 才算完成
+        self.tap(*X_CLOSE, wait=1.5)
+        self.to_main_menu()
+
+    # ------------------------------------------------------------------ orchestration
+    def run(
+        self,
+        tasks: list[str],
+        restart: bool = True,
+        fresh: bool = False,
+        mark_done: Optional[list[str]] = None,
+    ):
+        self.day = self.game_day()
+        self._load_state(tasks, fresh)
+        # 人工接管后，可以把“保持现状、不用继续”的任务手工标为完成
+        for task in mark_done or []:
+            if task in TASK_LABELS and task not in self.completed:
+                self.completed.append(task)
+                self.log(f"人工标记为已完成: {TASK_LABELS[task]}")
+        if self.completed:
+            self._save_state()
+        # 同一天重跑时跳过已完成的任务，其余继续
+        remaining = [t for t in tasks if t not in self.completed]
+        if not remaining:
+            self.log(
+                "今天这些任务都已经完成："
+                + "、".join(TASK_LABELS.get(t, t) for t in tasks)
+            )
+            if not self.status == "failed":
+                self.status = "done"
+                self._save_state()
+            return 0
+        self.log(
+            "开始运行，任务: "
+            + ", ".join(remaining)
+            + (f"（跳过已完成: {', '.join(self.completed)}）" if self.completed else "")
+        )
+        self.status = "running"
+        self.failure = ""
+        self._save_state()
+        try:
+            self.check_device()
+            self.launch_game(restart=restart)
+            self.to_main_menu()
+            for task in tasks:
+                if task in self.completed:
+                    self.log(f"跳过已完成任务: {TASK_LABELS[task]}")
+                    continue
+                self.current_task = task
+                self.current_step = TASK_LABELS[task]
+                self._save_state()
+                if task == "home":
+                    self.claim_home()
+                elif task == "seeds":
+                    if self.seeds_bought:
+                        self.log("今日种子已经买过，跳过购买，直接去种子仓库")
+                    else:
+                        self.buy_seeds()
+                        self.seeds_bought = True
+                        self._save_state()
+                    self.deposit_seeds()
+                elif task == "stamina":
+                    self.clear_stamina()
+                elif task == "activity":
+                    self.claim_activity()
+                self.completed.append(task)
+                self.current_task = None
+                self.current_step = ""
+                self._save_state()
+                self.log(f"完成任务: {TASK_LABELS[task]}")
+            self.status = "done"
+            self.current_task = None
+            self.current_step = ""
+            self._save_state()
+            self.log("全部任务结束")
+            return 0
+        except RunCancelled:
+            self.status = "cancelled"
+            self._save_state()
+            self.log("已在 App 中停止；当前进度已保存")
+            return 2
+        except NeedHuman as exc:
+            # need_human 已经发过通知，并保存了最后一步；这里什么也不点
+            self.log(f"已停手等待接管：{exc}")
+            return 1
+        except Exception as exc:
+            try:
+                self.need_human(f"程序异常: {exc!r}")
+            except NeedHuman:
+                pass
+            return 1
+
+
+
+def next_daily_time(hhmm: str) -> datetime:
+    hour, minute = [int(x) for x in hhmm.split(":", 1)]
+    now = datetime.now()
+    target = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if target <= now:
+        target += timedelta(days=1)
+    return target
+
+
+def main():
+    parser = argparse.ArgumentParser(description="蓝色星原：旅谣 ADB 自动脚本")
+    parser.add_argument(
+        "--tasks",
+        default="all",
+        help="逗号分隔: home,seeds,stamina,activity 或 all。默认 all",
+    )
+    parser.add_argument("--serial", default=None, help="adb 设备序列号（多设备时指定）")
+    parser.add_argument(
+        "--no-restart", action="store_true", help="不强制重启游戏，直接从当前画面导航"
+    )
+    parser.add_argument(
+        "--fresh",
+        action="store_true",
+        help="忽略今天的已完成进度，从头再做（同一天默认会从失败处继续）",
+    )
+    parser.add_argument(
+        "--mark-done",
+        default="",
+        help="人工接管后，把指定任务直接标记完成再继续，逗号分隔，例如 stamina,activity",
+    )
+    parser.add_argument(
+        "--daemon",
+        nargs="?",
+        const="04:10",
+        default=None,
+        metavar="HH:MM",
+        help="每天在该时间自动运行（本机时间），例如 --daemon 04:10",
+    )
+    args = parser.parse_args()
+
+    all_tasks = ["home", "seeds", "stamina", "activity"]
+    if args.tasks.strip() == "all":
+        tasks = all_tasks
+    else:
+        tasks = [x.strip() for x in args.tasks.split(",") if x.strip()]
+        unknown = [x for x in tasks if x not in all_tasks]
+        if unknown:
+            parser.error(f"未知任务: {unknown}")
+
+    mark_done = [x.strip() for x in args.mark_done.split(",") if x.strip()]
+    bad_done = [x for x in mark_done if x not in all_tasks]
+    if bad_done:
+        parser.error(f"未知任务: {bad_done}")
+
+    if args.daemon:
+        bot = BlueStarBot(serial=args.serial)
+        while True:
+            target = next_daily_time(args.daemon)
+            print(f"下一次运行: {target:%Y-%m-%d %H:%M:%S}")
+            while datetime.now() < target:
+                time.sleep(min(60, max(1, (target - datetime.now()).total_seconds())))
+            try:
+                bot.run(tasks, restart=not args.no_restart, fresh=args.fresh, mark_done=None)
+            except Exception as exc:
+                bot.log(f"运行异常: {exc!r}")
+                time.sleep(60)
+    else:
+        bot = BlueStarBot(serial=args.serial)
+        bot.run(tasks, restart=not args.no_restart, fresh=args.fresh, mark_done=mark_done)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,12 @@
+.gradle/
+build/
+app/build/
+local.properties
+wheelhouse/
+__pycache__/
+*.pyc
+.idea/
+.cxx/
+*.iml
+*.apk
+.DS_Store
