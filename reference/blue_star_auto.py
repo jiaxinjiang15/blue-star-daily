@@ -61,8 +61,8 @@ MENU_HOME = (1177, 1181)
 MENU_COMMISSION = (2349, 938)
 
 # 家园中枢
-HUB_BASKET = (669, 748)
-HUB_RANCH_BASKET = (2260, 900)
+HUB_BASKET = (678, 750)
+HUB_RANCH_BASKET = (2302, 960)
 HUB_FARM = (1754, 1157)
 FARM_SEED_MANAGE = (2310, 1204)
 SEED_ONE_CLICK_ADD = (2539, 1103)
@@ -711,7 +711,7 @@ class BlueStarBot:
         # 收取两个篮子
         for name, pos in (("主篮子", HUB_BASKET), ("牧场篮子", HUB_RANCH_BASKET)):
             self.set_step(f"点击{name}")
-            self.log(f"点击{name}")
+            self.log(f"点击{name} @{pos[0]},{pos[1]}")
             self.tap(*pos, wait=2.0)
             self.dismiss_reward()
             time.sleep(1.0)

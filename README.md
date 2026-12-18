@@ -1,4 +1,4 @@
-# 蓝色 · 蓝色星原自动日常 1.0.19 源代码
+# 蓝色 · 蓝色星原自动日常 1.0.20 源代码
 
 这是 Android App「蓝色」（包名 `com.blue.auto`）的源代码，已做分享前清理。
 
@@ -6,8 +6,9 @@
 
 - 去掉了 `android.permission.INTERNET` 权限；合并后的 APK 权限中不再包含网络权限。
 - 去掉了 `gradle.properties` 里的本机 Python/JDK/aapt2 路径。
-- 版本号：1.0.19（versionCode 21）。
+- 版本号：1.0.20（versionCode 22）。
 - 修复 `--daemon` 时间参数未校验导致非法值抛出 `ValueError` 的问题；新增 `tests/` 回归测试。
+- 修正家园中枢右侧「牧场篮子」点击坐标，两个篮子都会尝试领取。
 
 ## 目录
 
