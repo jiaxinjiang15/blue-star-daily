@@ -1125,23 +1125,30 @@ class BlueStarBot:
             if self._seed_queue_month_index(image) != 0:
                 self.need_human("从背包长按拖动月麻后，它没有到第 1 格")
             self.log("已从背包把月麻长按拖到第 1 格")
-        # 月麻已在第 1 格。当前背包只有一张小麦卡，先把它拖进队列第 2 格。
-        self.set_step("把背包里的小麦放进队列")
+        # 月麻已在第 1 格。队列没满时，把小麦补进第一个空格。
+        # 长按拖进空格在部分画面下不生效，所以失败后改用游戏自带的一键添加。
         res = self.read()
         empties = self._seed_queue_empty_indices(res)
+        filled = 0
         if not empties:
-            self.need_human("队列已经满了，没地方放小麦")
-        target = empties[0]
-        self.log(f"背包里的小麦准备放到第 {target + 1} 格")
-        self._inventory_drag_leftmost_to_queue(target)
-        res = self.read()
-        if target in self._seed_queue_empty_indices(res):
-            self.need_human("从背包长按拖动小麦后，它没有进队列")
-        self.log(f"小麦已放进第 {target + 1} 格")
+            self.log("种子队列已满，跳过放入小麦")
+        else:
+            self.set_step("把背包里的小麦放进队列")
+            target = empties[0]
+            self.log(f"背包里的小麦准备放到第 {target + 1} 格")
+            self._inventory_drag_leftmost_to_queue(target)
+            res = self.read()
+            if target in self._seed_queue_empty_indices(res):
+                self.log("长按拖动小麦未进队列，改用一键添加")
+                self.tap(*SEED_ONE_CLICK_ADD, wait=1.5)
+                res = self.read()
+                if target in self._seed_queue_empty_indices(res):
+                    self.need_human("拖动小麦和一键添加后，它都没有进队列")
+            self.log(f"小麦已放进第 {target + 1} 格")
+            filled += 1
 
-        # 剩余空格随便用背包里的种子补满。
+        # 剩余空格随便用背包里的种子补满；拖动失败时同样改用一键添加。
         self.set_step("把剩余空格补满")
-        filled = 1
         for _ in range(12):
             res = self.read()
             empties = self._seed_queue_empty_indices(res)
@@ -1152,7 +1159,11 @@ class BlueStarBot:
             self._inventory_drag_leftmost_to_queue(target)
             res = self.read()
             if target in self._seed_queue_empty_indices(res):
-                self.need_human(f"拖动补种后，第 {target + 1} 格仍为空")
+                self.log("长按拖动补种未进队列，改用一键添加")
+                self.tap(*SEED_ONE_CLICK_ADD, wait=1.5)
+                res = self.read()
+                if target in self._seed_queue_empty_indices(res):
+                    self.need_human(f"拖动和一键添加后，第 {target + 1} 格仍为空")
             filled += 1
         res = self.read()
         remaining = self._seed_queue_empty_indices(res)
@@ -1369,6 +1380,16 @@ class BlueStarBot:
                 break
             if res.has("挑战失败") or res.has("战斗失败"):
                 self.need_human("战斗失败，需要人工处理")
+            # 自动战斗在战斗中途/结束后都可能自己关掉，导致停在“开启宝箱”或待机不动。
+            # 程序要一直盯着：只要没看到自动战斗状态，就点右上角重新打开。
+            if not res.has("自动战斗中"):
+                self.log("自动战斗处于关闭状态，点击右上角重新开启")
+                self.tap(*AUTO_BATTLE, wait=1.5)
+                res = self.read()
+                if res.has("自动战斗中"):
+                    self.log("自动战斗已重新开启")
+                else:
+                    self.log("点击右上角后仍未检测到自动战斗")
         if result is None:
             self.need_human("等待战斗结算超时")
         self.log("战斗结算完成")
