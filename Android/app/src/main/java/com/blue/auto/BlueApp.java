@@ -10,5 +10,6 @@ public class BlueApp extends Application {
     public void onCreate() {
         super.onCreate();
         appContext = this;
+        VirtualDisplayManager.init(this);
     }
 }

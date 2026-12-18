@@ -13,7 +13,30 @@ from app_bot import AppBot
 
 _ENGINE = None
 
-TASKS = ["home", "seeds", "stamina", "handbook", "activity"]
+TASKS = ["home", "buy", "plant", "stamina", "handbook", "activity"]
+
+
+def _load_task_config(files: Path):
+    """读取任务页写出的 task_config.json；缺失时按默认（全选，基础-结晶萃取）执行。"""
+    data = {}
+    try:
+        data = json.loads((files / "task_config.json").read_text(encoding="utf-8"))
+    except Exception:
+        data = {}
+    home = bool(data.get("home", True))
+    buy = bool(data.get("buy", True))
+    plant = bool(data.get("plant", True))
+    stamina = bool(data.get("stamina", True))
+    base = [str(x) for x in (data.get("base") or []) if str(x)]
+    weapon = [str(x) for x in (data.get("weapon") or []) if str(x)]
+    targets = [("base", n) for n in base] + [("weapon", n) for n in weapon]
+    if stamina and not targets:
+        targets = [("base", "结晶萃取")]
+    priority = data.get("plant_priority")
+    if priority is None:
+        priority = ["月麻种子"]
+    plant_priority = [str(x) for x in priority if str(x)]
+    return home, buy, plant, stamina, targets, plant_priority
 
 
 def _engine():
@@ -63,32 +86,34 @@ def run_all():
 
         engine = _engine()
         bot = AppBot(engine, bridge)
-        raw = ""
-        try:
-            raw = str(bridge.getPendingTasks() or "")
-        except Exception:
-            raw = ""
-        wanted = [x.strip() for x in raw.split(",") if x.strip()]
-        selected = [t for t in TASKS if t in wanted] if wanted else list(TASKS)
-        if not selected:
-            selected = list(TASKS)
-        result = bot.run(selected, restart=True, fresh=False)
+        home, buy, plant, stamina, targets, plant_priority = _load_task_config(files)
+        tasks = []
+        if home:
+            tasks.append("home")
+        if buy:
+            tasks.append("buy")
+        if plant:
+            tasks.append("plant")
+        if stamina:
+            tasks.append("stamina")
+        # 游记手册、日常活跃固定执行，不在任务页单独开关
+        tasks.extend(["handbook", "activity"])
+        bridge.addLog("本轮任务: " + ", ".join(tasks))
+        if plant_priority:
+            bridge.addLog("种菜优先顺序: " + " → ".join(plant_priority))
+        result = bot.run(
+            tasks,
+            restart=True,
+            fresh=False,
+            stamina_targets=targets,
+            plant_priority=plant_priority,
+        )
         if result == 0:
-            all_done = False
+            bridge.setState("今日已完成")
             try:
-                data = json.loads(base.STATE_PATH.read_text(encoding="utf-8"))
-                completed = set(data.get("completed") or [])
-                all_done = all(t in completed for t in TASKS)
+                bridge.notifyDone("蓝色 · 今日完成", "选中的任务、游记手册和日常活跃都处理完了。")
             except Exception:
-                all_done = set(selected) == set(TASKS)
-            if all_done:
-                bridge.setState("今日已完成")
-                try:
-                    bridge.notifyDone("蓝色 · 今日完成", "家园、种子、体力、游记手册和日常活跃都处理完了。")
-                except Exception:
-                    pass
-            else:
-                bridge.setState("本次任务已完成")
+                pass
             return "done"
         if result == 1:
             return "need_human"

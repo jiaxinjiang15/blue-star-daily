@@ -4,6 +4,7 @@ import android.app.Notification;
 import android.app.Service;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
+import android.media.AudioManager;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.PowerManager;
@@ -17,11 +18,10 @@ import com.chaquo.python.android.AndroidPlatform;
 public class BotService extends Service {
     private static final String TAG = "BlueBot";
     public static final String ACTION_STOP = "com.blue.auto.STOP";
-    public static final String EXTRA_TASKS = "tasks";
-    public static final String EXTRA_SOURCE = "source";
 
     private volatile boolean started = false;
     private PowerManager.WakeLock wakeLock;
+    private boolean mutedByUs = false;
 
     @Override
     public void onCreate() {
@@ -40,23 +40,26 @@ public class BotService extends Service {
         started = true;
         Bridge.setRunning(true);
         Bridge.resetCancel();
-        String tasks = intent == null ? null : intent.getStringExtra(EXTRA_TASKS);
-        Bridge.setPendingTasks(tasks == null ? "" : tasks);
+        Bridge.setPhase("prepare");
         startForegroundNow();
 
         final PowerManager power = (PowerManager) getSystemService(POWER_SERVICE);
         if (power != null) {
-            wakeLock = power.newWakeLock(
-                    PowerManager.SCREEN_BRIGHT_WAKE_LOCK
+            boolean closeScreen = AppConfig.closeScreenOnReady(this)
+                    && VirtualDisplayManager.isEnabled();
+            int wakeFlags = closeScreen
+                    ? PowerManager.PARTIAL_WAKE_LOCK
+                    : (PowerManager.SCREEN_BRIGHT_WAKE_LOCK
                             | PowerManager.ACQUIRE_CAUSES_WAKEUP
-                            | PowerManager.ON_AFTER_RELEASE,
-                    "blue:automation");
+                            | PowerManager.ON_AFTER_RELEASE);
+            wakeLock = power.newWakeLock(wakeFlags, "blue:automation");
             try {
                 wakeLock.acquire(2 * 60 * 60 * 1000L);
             } catch (Exception e) {
                 Log.w(TAG, "wake lock failed", e);
             }
         }
+        muteGameIfNeeded();
 
         Thread thread = new Thread(new Runnable() {
             @Override
@@ -95,7 +98,10 @@ public class BotService extends Service {
             Bridge.notify("蓝色 · 自动任务出错", "自动任务意外停止，需要你打开蓝色查看并接管。\n" + error.getMessage());
             result = "error";
         } finally {
+            Bridge.onRunFinished();
+            Bridge.setPhase("done");
             Bridge.setRunning(false);
+            restoreGameVolume();
             if (wakeLock != null) {
                 try {
                     if (wakeLock.isHeld()) wakeLock.release();
@@ -114,6 +120,7 @@ public class BotService extends Service {
 
     @Override
     public void onDestroy() {
+        restoreGameVolume();
         if (wakeLock != null) {
             try {
                 if (wakeLock.isHeld()) wakeLock.release();
@@ -128,5 +135,32 @@ public class BotService extends Service {
     @Override
     public IBinder onBind(Intent intent) {
         return null;
+    }
+
+    private void muteGameIfNeeded() {
+        if (!AppConfig.muteGameOnRun(this)) return;
+        try {
+            AudioManager audio = (AudioManager) getSystemService(AUDIO_SERVICE);
+            if (audio == null) return;
+            if (!audio.isStreamMute(AudioManager.STREAM_MUSIC)) {
+                audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, 0);
+                mutedByUs = true;
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "mute failed", e);
+        }
+    }
+
+    private void restoreGameVolume() {
+        if (!mutedByUs) return;
+        mutedByUs = false;
+        try {
+            AudioManager audio = (AudioManager) getSystemService(AUDIO_SERVICE);
+            if (audio != null) {
+                audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0);
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "unmute failed", e);
+        }
     }
 }

@@ -190,10 +190,23 @@ class AppBot(BlueStarBot):
             self.need_human("没有安装《蓝色星原：旅谣》，或系统不允许启动游戏")
         time.sleep(4)
         self.log("等待游戏启动")
+        try:
+            self.bridge.setPhase("launch")
+        except Exception:
+            pass
         deadline = time.time() + 420
+        last_text = ""
         while time.time() < deadline:
             self._check_cancel()
             res = self.read()
+            last_text = res.text
+            if "进入游戏" in res.text:
+                btn = res.find_one("进入游戏")
+                if btn is not None:
+                    self.log("点击进入游戏")
+                    self.tap(btn.cx, btn.cy, wait=3)
+                    time.sleep(8)
+                    continue
             if "开始旅程" in res.text:
                 self.log("点击开始旅程")
                 self.tap(1400, 958, wait=3)
@@ -201,6 +214,10 @@ class AppBot(BlueStarBot):
                 continue
             if "UID" in res.text:
                 self.log("游戏已进入可操作界面")
+                try:
+                    self.bridge.onGameReady()
+                except Exception as exc:
+                    self.log(f"通知游戏就绪失败: {exc!r}")
                 return
             if "需要更新" in res.text and "确定" in res.text:
                 btn = res.find_one("确定", exact=True)
@@ -212,4 +229,8 @@ class AppBot(BlueStarBot):
             if "发生错误" in res.text or ("更新" in res.text and "确认" in res.text):
                 self.need_human("游戏启动时出现更新/错误弹窗，需要手动处理")
             time.sleep(6)
-        self.need_human("等待游戏启动超时，需要人工检查登录/更新/网络")
+        snippet = " ".join(last_text.split())[:60]
+        self.need_human(
+            "等待游戏启动超时，需要人工检查登录/更新/网络"
+            + (f"（最后画面文字：{snippet}）" if snippet else "（最后画面没有可读文字）")
+        )

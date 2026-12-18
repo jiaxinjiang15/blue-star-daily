@@ -1,11 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="BlueTheme" parent="@android:style/Theme.Material.NoActionBar">
-        <item name="android:windowBackground">#071424</item>
-        <item name="android:colorAccent">#5AA9FF</item>
-        <item name="android:navigationBarColor">#071424</item>
-        <item name="android:statusBarColor">#071424</item>
-        <item name="android:windowLightStatusBar">false</item>
-        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:windowBackground">#EAF3FF</item>
+        <item name="android:colorAccent">#2E86E6</item>
+        <item name="android:navigationBarColor">#EAF3FF</item>
+        <item name="android:statusBarColor">#EAF3FF</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
     </style>
 </resources>

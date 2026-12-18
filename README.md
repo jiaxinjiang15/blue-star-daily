@@ -1,68 +1,34 @@
-# 蓝色 · 蓝色星原自动日常 1.0.24 源代码
+# 蓝色 · 蓝色星原自动日常 1.0.42 源代码
 
-这是 Android App「蓝色」（包名 `com.blue.auto`）的源代码，已做分享前清理。
+这是 Android App「蓝色」（包名 `com.blue.auto`，版本 1.0.42 / versionCode 44）的源代码。
 
-## 1.0.24 的差异
+## 主要功能
 
-- 版本号：1.0.24（versionCode 26）。
-- 新增「排班」（定时计划）：仿三月七小助手的定时计划，按星期几 + 时间自动运行选中的任务。
-  - 支持多个排班，每个排班可设名称、启动时间、执行星期、任务子集、启用开关。
-  - 排班页面有一周概览、下次运行时间、上移/下移/编辑/删除、同时间重叠检测。
-  - 用 AlarmManager 到点唤醒；开机/更新后自动重新排班；到点时若已有任务运行会跳过并通知。
-  - 精确闹钟未授权时退回非精确闹钟并在页面提示去授权。
-- 主界面新增「排班」卡片和「管理排班」入口，显示下次运行时间。
-- 任务可在排班里单独勾选（家园/种子/清体力/游记手册/日常活跃）；手动「开始今日日常」仍执行全部未完成任务。
-
-## 1.0.23 的差异
-
-- 版本号：1.0.23（versionCode 25）。
-- 新增任务「游记手册」：清体力之后打开「普罗米利亚游记」，在「奖励」页和「任务」页分别点「一键领取」；某个页签没有「一键领取」时跳过，不判失败；不会点「解锁豪华版游记」。
-- 任务顺序调整为 家园 → 种子 → 体力 → 游记手册 → 日常活跃。
-- 主菜单识别到游记页面时会自动关闭，避免脚本卡在游记页。
-
-## 1.0.22 的差异
-
-- 版本号：1.0.22（versionCode 24）。
-- 自动战斗：改为识别自动战斗按钮左侧的齿轮图标来判断是否开启（带 OCR 兜底）；等待结算期间持续监视，被关时重新点开。
-- 自动领取宝箱倍率：每场战斗前通过齿轮把自动领取倍率设成本次目标（体力够 3 倍设 3 倍，否则设 1 倍），避免游戏在体力只够 2 倍时自动按 2 倍领取；设置失败会关闭自动战斗并停手。
-- 清体力：战斗结束后核对实际体力消耗，发现超过本次目标倍率立即停手通知。
-- 日常委托：选中「结晶萃取 IV」改为按右侧详情标题确认，并带重试，修复偶发误报。
-- 日常活跃：进度数字滚动时重读确认 100；已领取的低档宝箱点击后没有弹窗不再判失败。
-
-## 1.0.21 的差异
-
-- 版本号：1.0.21（versionCode 23）。
-- 家园右侧「牧场篮子」点击坐标修正为 2302,960，左侧主篮子保持已验证的 669,748。
-- 种子仓库：队列已满时跳过放入小麦；长按拖动失败时改用「一键添加」兜底。
-- 自动战斗：等待结算期间持续检查「自动战斗中」，检测不到时点击右上角重新开启。
-- 去掉了 `android.permission.INTERNET` 权限；合并后的 APK 权限中不再包含网络权限。
-- 去掉了 `gradle.properties` 里的本机 Python/JDK/aapt2 路径。
-- 修复 `--daemon` 时间参数未校验导致非法值抛出 `ValueError` 的问题；新增 `tests/` 回归测试。
+- 后台虚拟屏运行游戏，手机可正常使用其他应用。
+- 任务：家园收取、栗栗花小铺买种子、种菜（种子仓库入库）、清体力、游记手册、日常活跃。
+- 任务页可勾选清体力基础/武器委托，以及 15 种「种菜优先种子」的先后顺序。
+- 种菜优先种子：按勾选顺序把对应种子存入种子仓库，再补满 12 格；背包横条按卡面定位、弹窗标题识别，月麻额外支持蓝色图标定位。
+- 清体力倍率：够 3 倍就 3 倍，不够 3 倍就 2 倍，都不够就 1 倍；1 倍不够用凝萃原初水滴，绝不使用红色秘虹晶。
+- 游记手册在清体力之后、日常活跃之前执行；日常活跃领完任务奖励和宝箱后检查左下角进度，不是 100/100 就通知接管。
+- 条件失败时立即停手、发通知并保存进度，人工接管后可从断点继续。
 
 ## 目录
 
-- `Android/`：Android 工程
-  - `app/src/main/java/com/blue/auto/`：Java 代码（无障碍服务、手势桥、界面、后台服务）
+- `Android/`：Android 工程（Gradle 9.6、Android Gradle Plugin 9.4、Chaquopy 17.2）
+  - `app/src/main/java/com/blue/auto/`：Java 代码（界面、无障碍/Shizuku 桥、虚拟屏服务）
   - `app/src/main/python/`：内嵌 Python 代码
     - `blue_star_auto.py`：日常任务逻辑
-    - `app_bot.py`：把 ADB 控制层换成 App 内无障碍桥
-    - `blue_entry.py`：Chaquopy 入口与完成通知/振动
+    - `app_bot.py`：App 内桥接层
+    - `blue_entry.py`：Chaquopy 入口与任务调度
   - `app/src/main/res/`：图标、无障碍服务配置等资源
-  - `app/requirements.txt`：Python 依赖（OCR、OpenCV、NumPy 等）
-- `reference/blue_star_auto.py`：独立的 ADB 版脚本，供对照参考；App 实际运行的是 `Android/app/src/main/python/blue_star_auto.py`。
-- `tests/`：daemon 时间参数校验与 App 桥接层的单元测试。
-
-## 测试
-
-```bash
-python3 -m unittest discover -s tests -v
-```
+  - `app/requirements.txt`：Python 依赖
+- `reference/blue_star_auto.py`：同一份任务逻辑的独立 ADB 版脚本，供对照参考；App 实际运行 `Android/app/src/main/python/blue_star_auto.py`。
 
 ## 构建说明
 
-- 未包含构建产物、`local.properties`、约 180MB 的第三方 `wheelhouse` 依赖缓存。
-- 原工程构建配置使用了 `wheelhouse` 离线安装 Python 依赖；换环境需要补齐 `Android/wheelhouse`，或修改 `Android/app/build.gradle` 的 pip 配置后联网安装 `app/requirements.txt`。
-- `Android/gradle.properties` 里的本机路径已被移除；构建时请自行设置 JDK 17、Python 3.14 及（如需要）aapt2 路径。
+- 未包含构建产物、`local.properties`、`__pycache__` 和约 180MB 的 `wheelhouse` 离线依赖缓存。
+- `Android/app/build.gradle` 的 Chaquopy 配置默认从 `Android/wheelhouse` 离线安装 Python 依赖；换环境需要在 `Android/wheelhouse` 放入 wheel，或改成联网 pip 安装 `app/requirements.txt`。
+- `gradle.properties` 已去掉本机 JDK / Python / aapt2 路径；构建时请按本机环境配置。
 - 构建命令：`cd Android && ./gradlew :app:assembleDebug`。
-- 运行 App 后需要开启「无障碍服务」，脚本才能自动操作游戏。
+- 运行时需要手机已安装并授权 Shizuku，且开启「后台虚拟屏」。
 - 这是游戏日常自动化工具，使用时请自行确认游戏条款与账号安全。

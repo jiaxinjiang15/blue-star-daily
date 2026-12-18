@@ -32,7 +32,7 @@ public final class Bridge {
     private static volatile String state = "空闲";
     private static volatile boolean cancelled = false;
     private static volatile boolean running = false;
-    private static volatile String pendingTasks = "";
+    private static volatile String phase = "idle";
 
     private Bridge() {}
 
@@ -50,22 +50,15 @@ public final class Bridge {
     public static String getState() { return state; }
     public static void setState(String value) { state = value == null ? "" : value; }
 
+    public static String getPhase() { return phase; }
+    public static void setPhase(String value) { phase = value == null ? "idle" : value; }
+
     public static boolean isCancelled() { return cancelled; }
     public static void resetCancel() { cancelled = false; }
     public static void cancel() { cancelled = true; }
 
     public static boolean isRunning() { return running; }
     public static void setRunning(boolean value) { running = value; }
-
-    /** 本次要执行的任务（逗号分隔）；空字符串表示全部任务。 */
-    public static String getPendingTasks() {
-        String v = pendingTasks;
-        return v == null ? "" : v;
-    }
-
-    public static void setPendingTasks(String value) {
-        pendingTasks = value == null ? "" : value;
-    }
 
     public static void addLog(String line) {
         if (line == null) return;
@@ -90,10 +83,16 @@ public final class Bridge {
 
     // ---------- 设备控制 ----------
     public static boolean serviceReady() {
+        if (VirtualDisplayManager.isEnabled()) return VirtualDisplayManager.isServiceReady();
+        return BlueAccessibilityService.getInstance() != null;
+    }
+
+    public static boolean accessibilityReady() {
         return BlueAccessibilityService.getInstance() != null;
     }
 
     public static String captureToFile() {
+        if (VirtualDisplayManager.isEnabled()) return VirtualDisplayManager.captureToFile();
         BlueAccessibilityService service = BlueAccessibilityService.getInstance();
         if (service == null) throw new IllegalStateException("无障碍服务未开启");
         Bitmap bitmap = service.captureBlocking();
@@ -111,11 +110,19 @@ public final class Bridge {
     }
 
     public static void tap(int x, int y) {
+        if (VirtualDisplayManager.isEnabled()) {
+            VirtualDisplayManager.tap(x, y);
+            return;
+        }
         BlueAccessibilityService service = requireService();
         if (!service.tapBlocking(x, y)) throw new RuntimeException("点击手势未被系统接受");
     }
 
     public static void swipe(int x1, int y1, int x2, int y2, int durationMs) {
+        if (VirtualDisplayManager.isEnabled()) {
+            VirtualDisplayManager.swipe(x1, y1, x2, y2, durationMs);
+            return;
+        }
         BlueAccessibilityService service = requireService();
         if (!service.swipeBlocking(x1, y1, x2, y2, durationMs)) {
             throw new RuntimeException("滑动手势未被系统接受");
@@ -123,6 +130,10 @@ public final class Bridge {
     }
 
     public static void longPressDrag(int x1, int y1, int x2, int y2, int holdMs, int moveMs) {
+        if (VirtualDisplayManager.isEnabled()) {
+            VirtualDisplayManager.longPressDrag(x1, y1, x2, y2, holdMs, moveMs);
+            return;
+        }
         BlueAccessibilityService service = requireService();
         if (!service.longPressDragBlocking(x1, y1, x2, y2, holdMs, moveMs)) {
             throw new RuntimeException("长按拖动手势未被系统接受");
@@ -130,6 +141,10 @@ public final class Bridge {
     }
 
     public static void back() {
+        if (VirtualDisplayManager.isEnabled()) {
+            VirtualDisplayManager.back();
+            return;
+        }
         BlueAccessibilityService service = requireService();
         if (!service.backBlocking()) throw new RuntimeException("返回动作未被系统接受");
     }
@@ -141,17 +156,20 @@ public final class Bridge {
     }
 
     public static boolean isGameForeground() {
+        if (VirtualDisplayManager.isEnabled()) return VirtualDisplayManager.isGameForeground();
         BlueAccessibilityService service = BlueAccessibilityService.getInstance();
         return service != null && service.isGameForeground();
     }
 
     public static String currentPackage() {
+        if (VirtualDisplayManager.isEnabled()) return GAME_PACKAGE;
         BlueAccessibilityService service = BlueAccessibilityService.getInstance();
         return service == null ? "" : service.currentForegroundPackage();
     }
 
     @SuppressWarnings("deprecation")
     public static boolean launchGame() {
+        if (VirtualDisplayManager.isEnabled()) return VirtualDisplayManager.launchGame();
         Context c = context();
         Intent launch = c.getPackageManager().getLaunchIntentForPackage(GAME_PACKAGE);
         if (launch == null) return false;
@@ -175,6 +193,26 @@ public final class Bridge {
     }
 
     // ---------- 通知 ----------
+    /** Python 检测到游戏进入可操作界面时调用。 */
+    public static void onGameReady() {
+        phase = "run";
+        try {
+            if (VirtualDisplayManager.isEnabled()
+                    && AppConfig.closeScreenOnReady(BlueApp.appContext)) {
+                VirtualDisplayManager.screenOff();
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public static void onRunFinished() {
+        if (VirtualDisplayManager.isEnabled()) VirtualDisplayManager.releaseDisplay();
+        try {
+            VirtualDisplayManager.screenOnIfNeeded();
+        } catch (Throwable ignored) {
+        }
+    }
+
     public static void createChannels() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
         NotificationManager manager =
