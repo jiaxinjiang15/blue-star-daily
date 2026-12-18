@@ -32,6 +32,7 @@ public final class Bridge {
     private static volatile String state = "空闲";
     private static volatile boolean cancelled = false;
     private static volatile boolean running = false;
+    private static volatile String pendingTasks = "";
 
     private Bridge() {}
 
@@ -55,6 +56,16 @@ public final class Bridge {
 
     public static boolean isRunning() { return running; }
     public static void setRunning(boolean value) { running = value; }
+
+    /** 本次要执行的任务（逗号分隔）；空字符串表示全部任务。 */
+    public static String getPendingTasks() {
+        String v = pendingTasks;
+        return v == null ? "" : v;
+    }
+
+    public static void setPendingTasks(String value) {
+        pendingTasks = value == null ? "" : value;
+    }
 
     public static void addLog(String line) {
         if (line == null) return;

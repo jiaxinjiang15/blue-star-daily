@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import traceback
 from pathlib import Path
 
@@ -62,13 +63,32 @@ def run_all():
 
         engine = _engine()
         bot = AppBot(engine, bridge)
-        result = bot.run(TASKS, restart=True, fresh=False)
+        raw = ""
+        try:
+            raw = str(bridge.getPendingTasks() or "")
+        except Exception:
+            raw = ""
+        wanted = [x.strip() for x in raw.split(",") if x.strip()]
+        selected = [t for t in TASKS if t in wanted] if wanted else list(TASKS)
+        if not selected:
+            selected = list(TASKS)
+        result = bot.run(selected, restart=True, fresh=False)
         if result == 0:
-            bridge.setState("今日已完成")
+            all_done = False
             try:
-                bridge.notifyDone("蓝色 · 今日完成", "家园、种子、体力、游记手册和日常活跃都处理完了。")
+                data = json.loads(base.STATE_PATH.read_text(encoding="utf-8"))
+                completed = set(data.get("completed") or [])
+                all_done = all(t in completed for t in TASKS)
             except Exception:
-                pass
+                all_done = set(selected) == set(TASKS)
+            if all_done:
+                bridge.setState("今日已完成")
+                try:
+                    bridge.notifyDone("蓝色 · 今日完成", "家园、种子、体力、游记手册和日常活跃都处理完了。")
+                except Exception:
+                    pass
+            else:
+                bridge.setState("本次任务已完成")
             return "done"
         if result == 1:
             return "need_human"

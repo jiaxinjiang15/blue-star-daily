@@ -17,6 +17,8 @@ import com.chaquo.python.android.AndroidPlatform;
 public class BotService extends Service {
     private static final String TAG = "BlueBot";
     public static final String ACTION_STOP = "com.blue.auto.STOP";
+    public static final String EXTRA_TASKS = "tasks";
+    public static final String EXTRA_SOURCE = "source";
 
     private volatile boolean started = false;
     private PowerManager.WakeLock wakeLock;
@@ -38,6 +40,8 @@ public class BotService extends Service {
         started = true;
         Bridge.setRunning(true);
         Bridge.resetCancel();
+        String tasks = intent == null ? null : intent.getStringExtra(EXTRA_TASKS);
+        Bridge.setPendingTasks(tasks == null ? "" : tasks);
         startForegroundNow();
 
         final PowerManager power = (PowerManager) getSystemService(POWER_SERVICE);

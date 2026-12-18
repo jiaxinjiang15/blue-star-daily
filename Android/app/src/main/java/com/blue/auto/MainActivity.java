@@ -46,6 +46,7 @@ public class MainActivity extends Activity {
     private TextView stateView;
     private TextView accessibilityView;
     private TextView hintView;
+    private TextView scheduleView;
     private Button startButton;
     private Button stopButton;
     private Button permissionButton;
@@ -163,7 +164,7 @@ public class MainActivity extends Activity {
         stateView = text("空闲", 19, TEXT, true);
         stateView.setPadding(0, dp(6), 0, 0);
         statusCard.addView(stateView);
-        hintView = text("点开始后，蓝色会自己启动游戏并完成今天的家园、种子、体力和日常活跃。", 13, MUTED, false);
+        hintView = text("点开始后，蓝色会自己启动游戏并完成今天的家园、种子、体力、游记手册和日常活跃。", 13, MUTED, false);
         hintView.setPadding(0, dp(8), 0, 0);
         statusCard.addView(hintView);
         root.addView(statusCard, topMargin(dp(12)));
@@ -235,6 +236,24 @@ public class MainActivity extends Activity {
         skipButton.setVisibility(View.GONE);
         root.addView(skipButton, topMargin(dp(12)));
 
+        LinearLayout scheduleCard = card();
+        scheduleCard.addView(text("排班", 13, MUTED, false));
+        scheduleView = text("下次运行：还没有启用的排班", 16, TEXT, true);
+        scheduleView.setPadding(0, dp(6), 0, 0);
+        scheduleCard.addView(scheduleView);
+        TextView scheduleHint = text("到点自动启动游戏并运行勾选的任务；可以在「管理排班」里设置时间、星期和任务。", 12, MUTED, false);
+        scheduleHint.setPadding(0, dp(8), 0, 0);
+        scheduleCard.addView(scheduleHint);
+        Button scheduleButton = button("管理排班", ACCENT_DARK, ACCENT, ACCENT, true);
+        scheduleButton.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                startActivity(new Intent(MainActivity.this, ScheduleActivity.class));
+            }
+        });
+        scheduleCard.addView(scheduleButton, topMargin(dp(10)));
+        root.addView(scheduleCard, topMargin(dp(12)));
+
         TextView footer = text("失败会停手并通知；你接管后再按一次开始，已完成的任务会自动跳过。", 12, MUTED, false);
         footer.setPadding(0, dp(16), 0, 0);
         root.addView(footer);
@@ -298,6 +317,7 @@ public class MainActivity extends Activity {
         }
         Bridge.clearLogs();
         Bridge.addLog(prelude == null ? "开始今日日常" : prelude);
+        Bridge.setPendingTasks("");
         Bridge.setState("正在启动…");
         Bridge.resetCancel();
         Intent intent = new Intent(this, BotService.class);
@@ -311,6 +331,7 @@ public class MainActivity extends Activity {
         if ("home".equals(id)) return "家园领取";
         if ("seeds".equals(id)) return "种子购买/排序";
         if ("stamina".equals(id)) return "清体力";
+        if ("handbook".equals(id)) return "游记手册";
         if ("activity".equals(id)) return "日常活跃";
         return id;
     }
@@ -418,8 +439,9 @@ public class MainActivity extends Activity {
             hintView.setText("今天已经完成过了。再点一次只会快速核对，不会重复操作。");
         } else {
             startButton.setText("开始今日日常");
-            hintView.setText("点开始后，蓝色会自己启动游戏并完成今天的家园、种子、体力和日常活跃。");
+            hintView.setText("点开始后，蓝色会自己启动游戏并完成今天的家园、种子、体力、游记手册和日常活跃。");
         }
+        scheduleView.setText("下次运行：" + ScheduleManager.nextSummary(this));
     }
 
     private void showLogs() {
