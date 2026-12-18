@@ -7,6 +7,7 @@
 - 去掉了 `android.permission.INTERNET` 权限；合并后的 APK 权限中不再包含网络权限。
 - 去掉了 `gradle.properties` 里的本机 Python/JDK/aapt2 路径。
 - 版本号：1.0.19（versionCode 21）。
+- 修复 `--daemon` 时间参数未校验导致非法值抛出 `ValueError` 的问题；新增 `tests/` 回归测试。
 
 ## 目录
 
@@ -19,6 +20,13 @@
   - `app/src/main/res/`：图标、无障碍服务配置等资源
   - `app/requirements.txt`：Python 依赖（OCR、OpenCV、NumPy 等）
 - `reference/blue_star_auto.py`：独立的 ADB 版脚本，供对照参考；App 实际运行的是 `Android/app/src/main/python/blue_star_auto.py`。
+- `tests/`：daemon 时间参数校验与 App 桥接层的单元测试。
+
+## 测试
+
+```bash
+python3 -m unittest discover -s tests -v
+```
 
 ## 构建说明
 

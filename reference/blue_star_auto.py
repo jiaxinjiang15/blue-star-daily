@@ -1701,6 +1701,12 @@ class BlueStarBot:
 
 
 
+def daemon_time(value: str) -> str:
+    if not re.fullmatch(r"(?:[01]?[0-9]|2[0-3]):[0-5][0-9]", value):
+        raise argparse.ArgumentTypeError("请使用 HH:MM 格式，时间范围为 00:00 到 23:59")
+    return value
+
+
 def next_daily_time(hhmm: str) -> datetime:
     hour, minute = [int(x) for x in hhmm.split(":", 1)]
     now = datetime.now()
@@ -1736,6 +1742,7 @@ def main():
         nargs="?",
         const="04:10",
         default=None,
+        type=daemon_time,
         metavar="HH:MM",
         help="每天在该时间自动运行（本机时间），例如 --daemon 04:10",
     )
