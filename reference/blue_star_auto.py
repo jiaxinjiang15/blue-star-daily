@@ -90,6 +90,11 @@ STAGE_DIFFICULTY_1 = (2001, 413)
 STAGE_SINGLE = (2437, 997)
 STAGE_START = (2138, 1172)
 AUTO_BATTLE = (2612, 80)
+AUTO_BATTLE_GEAR = (2501, 85)
+# 自动战斗开启时，自动战斗按钮左侧会出现齿轮设置图标。
+# 模板取自 1300x585 参考画面中齿轮区域（31x31 灰度）。
+AUTO_BATTLE_GEAR_TEMPLATE_B64 = "MCosJR0hGDJJU1dRRT85NTxHTFBSUEo7FRsrGxYbHzAsJx8fKEJUWEUxKSUfJx8hJyYtR2CAbjgYGR0kIB8wKh0cLj5SSj0tIiQnIRsYGh4eHiYwbXFPJRQdJxoeKyMYJ0RQQyoeIiQlJiMfIR0YHSEcFipDUEEnHiAZHh4cJUBORCsjJSwqIiEjHyIaFRwfICUbJkNSPyUcJB8UIDxSRCQbJCcoKSIeJFpFIxUcGRciJxssR0w0GyAfGi5KSy8WHyQfIyoeJ1C8lk4bGyIfISYbHzBMSSQaICY8TDohHSImKTxEMVm408yMQjQ/NiYnJyMiR1s3IiEjUEclGiMlJCnEybjA1NTNzby/yoktKCojNDVUSh8iKVA/IhwiGS8sts3XxKuFlavQ1syHLycmICYtT1UuIDJSMh0gISAsJK/axHItKC9EicnPkCQmKy8iJEJYMB48VCgbIyEhL0O0xWosGyYVGDaezqItGRopGR0yVzYbQ1UjGyUhJGCj3spDHiMdGyEdbtXQmkshIRshI1FEG0ZUJB4jIVWj3tOsOigbISopIEnJ0dKFMhsgJBtLTR1EUichHh8weL3RsUcmFRsdGB9n18qoVxwUGxshUUofQlAqIxseHiVawM9qLyMmHx8kmNelMxkVKiYYL1k6IDVLOh8aHyIoKrrDxmQoJyE0f8rShR8jHRwlIzpUNR0zTUIjGiYkIy7UztG+poSTtNHX0pQiICQkHyVIUicdLElLLBslJh0zy8vIw9bX2cq6wM6WJiEoKBksVkkcHiM7TjsgHCYfIk9DT1W6xtKUT0RHOSUkICQhPFY5HB8bKUlLLxsfKCwqHSgdX8mnTBcfHhgeIxUiOFBJJSEgHB87T0EqKCUZIh4oLRtzSiIfHhkkJyAYLE1VNhoiICQeKD9JQiooJC4kHC8dKh4aJiIdJyIiMEFPQSQeICEsIhksSVI/KiMeKx4aLRUqIRojISEkKEhRRykaJyAhKyYfHiw+V0o2JiMmJSEkIyEdHCAoL11QPCsgHiEkHy8wKCAjLEdVXFA6KSMiGRgZICw8SlNGOy0kISEhIR4yNjAlICMiNUpUU05KSEA/QEZNUVBMLSYfHiIkIBwbMTQwKigqIiMnM0JNT0xST0tJRTwuIyMgHiAkJSAbGzAwLi0vMjArJSEhJCovLSomJCMjIiAiISIjJCMgHhsyMC4tLzEwLi0qJB8fIRoaGhscHyMlICAgICAgHx4ZNDIvLS8xNzMzNjUtJSAiIyMkIyMiIickIiMlJSMhHg=="
+_AUTO_GEAR_TEMPLATE = None
 
 # 活跃度宝箱 (阈值, x, y)
 ACTIVITY_CHESTS = [
@@ -1125,23 +1130,30 @@ class BlueStarBot:
             if self._seed_queue_month_index(image) != 0:
                 self.need_human("从背包长按拖动月麻后，它没有到第 1 格")
             self.log("已从背包把月麻长按拖到第 1 格")
-        # 月麻已在第 1 格。当前背包只有一张小麦卡，先把它拖进队列第 2 格。
-        self.set_step("把背包里的小麦放进队列")
+        # 月麻已在第 1 格。队列没满时，把小麦补进第一个空格。
+        # 长按拖进空格在部分画面下不生效，所以失败后改用游戏自带的一键添加。
         res = self.read()
         empties = self._seed_queue_empty_indices(res)
+        filled = 0
         if not empties:
-            self.need_human("队列已经满了，没地方放小麦")
-        target = empties[0]
-        self.log(f"背包里的小麦准备放到第 {target + 1} 格")
-        self._inventory_drag_leftmost_to_queue(target)
-        res = self.read()
-        if target in self._seed_queue_empty_indices(res):
-            self.need_human("从背包长按拖动小麦后，它没有进队列")
-        self.log(f"小麦已放进第 {target + 1} 格")
+            self.log("种子队列已满，跳过放入小麦")
+        else:
+            self.set_step("把背包里的小麦放进队列")
+            target = empties[0]
+            self.log(f"背包里的小麦准备放到第 {target + 1} 格")
+            self._inventory_drag_leftmost_to_queue(target)
+            res = self.read()
+            if target in self._seed_queue_empty_indices(res):
+                self.log("长按拖动小麦未进队列，改用一键添加")
+                self.tap(*SEED_ONE_CLICK_ADD, wait=1.5)
+                res = self.read()
+                if target in self._seed_queue_empty_indices(res):
+                    self.need_human("拖动小麦和一键添加后，它都没有进队列")
+            self.log(f"小麦已放进第 {target + 1} 格")
+            filled += 1
 
-        # 剩余空格随便用背包里的种子补满。
+        # 剩余空格随便用背包里的种子补满；拖动失败时同样改用一键添加。
         self.set_step("把剩余空格补满")
-        filled = 1
         for _ in range(12):
             res = self.read()
             empties = self._seed_queue_empty_indices(res)
@@ -1152,7 +1164,11 @@ class BlueStarBot:
             self._inventory_drag_leftmost_to_queue(target)
             res = self.read()
             if target in self._seed_queue_empty_indices(res):
-                self.need_human(f"拖动补种后，第 {target + 1} 格仍为空")
+                self.log("长按拖动补种未进队列，改用一键添加")
+                self.tap(*SEED_ONE_CLICK_ADD, wait=1.5)
+                res = self.read()
+                if target in self._seed_queue_empty_indices(res):
+                    self.need_human(f"拖动和一键添加后，第 {target + 1} 格仍为空")
             filled += 1
         res = self.read()
         remaining = self._seed_queue_empty_indices(res)
@@ -1164,6 +1180,163 @@ class BlueStarBot:
         self.tap(*X_CLOSE, wait=1.5)
         time.sleep(1)
         self.to_main_menu()
+
+    # ------------------------------------------------------------------ auto battle
+    @staticmethod
+    def _gear_template():
+        global _AUTO_GEAR_TEMPLATE
+        if _AUTO_GEAR_TEMPLATE is None:
+            import base64
+            raw = base64.b64decode(AUTO_BATTLE_GEAR_TEMPLATE_B64)
+            _AUTO_GEAR_TEMPLATE = np.frombuffer(raw, dtype=np.uint8).reshape(31, 31)
+        return _AUTO_GEAR_TEMPLATE
+
+    def _auto_gear_present(self, image) -> Optional[bool]:
+        """检测自动战斗按钮左侧的齿轮。出现=自动战斗开启；检测不可用时返回 None。"""
+        try:
+            import cv2
+            if image is None or getattr(image, "size", 0) == 0:
+                return None
+            small = cv2.resize(image, (1300, 585), interpolation=cv2.INTER_AREA)
+            gray = cv2.cvtColor(small, cv2.COLOR_RGB2GRAY)
+            roi = gray[10:70, 1120:1200]
+            tpl = self._gear_template()
+            if roi.shape[0] < tpl.shape[0] or roi.shape[1] < tpl.shape[1]:
+                return None
+            score = float(cv2.matchTemplate(roi, tpl, cv2.TM_CCOEFF_NORMED).max())
+            if score >= 0.78:
+                return True
+            return False
+        except Exception:
+            return None
+
+    def _auto_on(self, res: OcrResult) -> bool:
+        if self._auto_gear_present(res.image):
+            return True
+        return res.has("自动战斗中")
+
+    @staticmethod
+    def _battle_hud_present(res: OcrResult) -> bool:
+        return any(
+            k in res.text
+            for k in ("挑战目标", "击败敌人", "剩余", "打开宝箱", "开启宝箱", "自动战斗中")
+        )
+
+    def _ensure_auto_battle_on(self, res: Optional[OcrResult] = None) -> OcrResult:
+        if res is None:
+            res = self.read()
+        for _ in range(3):
+            if self._auto_on(res):
+                return res
+            self.log("自动战斗处于关闭状态，点击右上角开启")
+            self.tap(*AUTO_BATTLE, wait=1.5)
+            time.sleep(0.8)
+            res = self.read()
+        if not self._auto_on(res):
+            self.need_human("没有确认到自动战斗开启")
+        return res
+
+    def _wait_auto_gear(self, timeout: float = 2.0) -> bool:
+        """轮询截屏看齿轮是否出现（不做 OCR，速度更快）。"""
+        end = time.time() + timeout
+        while True:
+            if self._auto_gear_present(self.screenshot()):
+                return True
+            if time.time() >= end:
+                return False
+            time.sleep(0.6)
+
+    def _battle_started_fast(self) -> bool:
+        """只看左上角挑战目标，确认已经进入战斗。比整屏 OCR 快很多。"""
+        try:
+            res = self.read(crop=(0, 80, 1150, 900), scale=0.8)
+        except Exception:
+            return False
+        return any(k in res.text for k in ("挑战目标", "击败敌人", "前往调查"))
+
+    @staticmethod
+    def _claim_option_items(res: OcrResult) -> dict:
+        out: dict = {}
+        for it in res.items:
+            t = re.sub(r"\s+", "", it.text)
+            for ch in ("l", "I", "|", "！"):
+                t = t.replace(ch, "1")
+            m = re.search(r"([123])\s*倍", t)
+            if m:
+                out.setdefault(int(m.group(1)), it)
+        return out
+
+    @staticmethod
+    def _option_selected(image, item) -> bool:
+        """倍率选项被选中时是深色底；检查选项文字框里的深色占比。"""
+        try:
+            import cv2
+            gray = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
+            h, w = gray.shape[:2]
+            x1, y1, x2, y2 = item.box
+            crop = gray[
+                max(0, int(y1) - 12):min(h, int(y2) + 12),
+                max(0, int(x1) - 24):min(w, int(x2) + 24),
+            ]
+            if crop.size == 0:
+                return False
+            return float((crop < 140).mean()) > 0.45
+        except Exception:
+            return False
+
+    def _close_auto_gear_menu(self):
+        # 点在弹窗右侧外的空白处关闭；这只在自动战斗开启的关卡里出现，下方有兜底校验
+        self.tap(2740, 700, wait=1.0)
+
+    def _set_auto_claim_multiplier(self, target: int) -> bool:
+        """用自动战斗按钮左侧的齿轮，把「自动领取宝箱」倍率设成本次目标（3 或 1）。
+
+        自动战斗开启时会自动领取宝箱；如果游戏里的倍率是 3 倍而当前体力只够 2 倍，
+        游戏会自动按 2 倍领取。所以每场战斗开始前都必须按本次目标重新设置。
+        """
+        if target not in (1, 3):
+            return False
+        if not self._auto_gear_present(self.screenshot()):
+            self.log("看不到自动战斗左侧的齿轮设置图标")
+            return False
+        self.log(f"打开自动领取倍率设置，目标 {target} 倍")
+        self.tap(*AUTO_BATTLE_GEAR, wait=1.5)
+        res = self.read()
+        opts = self._claim_option_items(res)
+        if target not in opts:
+            time.sleep(1.0)
+            res = self.read()
+            opts = self._claim_option_items(res)
+        if target not in opts:
+            self.log(f"倍率设置里没有找到 {target} 倍选项（识别到: {sorted(opts)}）")
+            self._close_auto_gear_menu()
+            return False
+        item = opts[target]
+        self.tap(item.cx, item.cy, wait=1.0)
+        res2 = self.read()
+        opts2 = self._claim_option_items(res2)
+        if opts2:
+            chosen = opts2.get(target)
+            ok = chosen is not None and self._option_selected(res2.image, chosen)
+            self._close_auto_gear_menu()
+            if not ok:
+                self.log(f"点了 {target} 倍但选项没有变成选中状态")
+            return ok
+        # 选完弹窗直接关掉了：视为已选中，后面用实际体力消耗再做兜底校验
+        self.log(f"已选择 {target} 倍并关闭倍率弹窗")
+        return True
+
+    @staticmethod
+    def _stage_ready(res: OcrResult) -> bool:
+        """右侧详情标题是「结晶萃取」、并出现单人挑战/消耗说明，才算选中了关卡。"""
+        title = any(
+            it.cx > 1800 and it.cy < 600 and "结晶" in it.text for it in res.items
+        )
+        return (
+            title
+            and res.has("单人挑战")
+            and res.has("领取奖励需要消耗")
+        )
 
     # ------------------------------------------------------------------ commissions
     def _read_stamina(self, res: OcrResult) -> Optional[int]:
@@ -1201,12 +1374,22 @@ class BlueStarBot:
         if not (res.has("基础材料") and res.has("单人挑战")):
             self.need_human("没有打开日常委托关卡页")
         # 确保在「基础材料」「结晶萃取」「难度 IV」
-        self.click_required(res, "基础材料", exact=True, wait=1.0)
+        self.click_required(res, "基础材料", exact=True, wait=1.2)
+        time.sleep(0.8)
         self.tap(*STAGE_CRYSTAL, wait=1.5)
-        self.tap(*STAGE_DIFFICULTY_4, wait=1.0)
-        res = self.read()
-        if "结晶萃取" not in res.text or "单人挑战" not in res.text:
-            self.need_human("没有选中结晶萃取关卡")
+        self.tap(*STAGE_DIFFICULTY_4, wait=1.2)
+        res = self.wait_until(
+            lambda r: self._stage_ready(r), timeout=12, interval=1.5, desc="选中结晶萃取 IV"
+        )
+        if not self._stage_ready(res):
+            # 页面切换动画期间点击可能没生效，再点一次卡片和难度
+            self.tap(*STAGE_CRYSTAL, wait=1.5)
+            self.tap(*STAGE_DIFFICULTY_4, wait=1.2)
+            res = self.wait_until(
+                lambda r: self._stage_ready(r), timeout=15, interval=1.5, desc="选中结晶萃取 IV"
+            )
+        if not self._stage_ready(res):
+            self.need_human("没有选中结晶萃取 IV 关卡")
         return res
 
     @staticmethod
@@ -1296,9 +1479,9 @@ class BlueStarBot:
     def _start_one_fight(self, multiplier: int = 1) -> bool:
         # 已经在关卡选择页
         res = self.read()
-        if not res.has("单人挑战"):
+        if not self._stage_ready(res):
             res = self._open_commission_stage()
-        if not res.has("单人挑战"):
+        if not self._stage_ready(res):
             self.need_human("进入日常委托关卡页失败")
         self.set_step("单人挑战")
         self.tap(*STAGE_SINGLE, wait=2.5)
@@ -1308,40 +1491,36 @@ class BlueStarBot:
         item = res.find_one("开始委托")
         self.log(f"点击开始委托 @({item.cx},{item.cy})")
         self.tap(item.cx, item.cy, wait=2.0)
-        # 等待进入关卡
-        res = self.wait_until(
-            lambda r: r.has("挑战目标")
-            or r.has("击败敌人")
-            or r.has("前往调查")
-            or r.has("自动战斗中"),
-            timeout=60,
-            interval=2,
-            desc="进入关卡",
-        )
-        if not (
-            res.has("挑战目标")
-            or res.has("击败敌人")
-            or res.has("前往调查")
-            or res.has("自动战斗中")
-        ):
+        # 等待进入关卡：只看左上角挑战目标，避免整屏 OCR 太慢把倍率设置拖到战斗结束
+        deadline = time.time() + 60
+        started = False
+        while time.time() < deadline:
+            time.sleep(1.0)
+            if self._battle_started_fast():
+                started = True
+                break
+        if not started:
             self.need_human("没有进入关卡")
-        # 点右上角自动战斗。自动战斗会跨关卡保留，先确认是否已经开着。
-        res = self.read()
-        if not res.has("自动战斗中"):
-            for _ in range(3):
-                self.tap(*AUTO_BATTLE, wait=1.5)
-                res = self.read()
-                if res.has("自动战斗中"):
-                    break
-                # 按一次没亮就再按一次（有时第一下只是打开/关闭没生效）
-                time.sleep(0.5)
+        # 自动战斗会跨关卡保留：先看右上角齿轮在不在；不在就点自动战斗按钮开启。
+        gear_on = self._wait_auto_gear(1.5)
+        if not gear_on:
+            self.log("自动战斗处于关闭状态，点击右上角开启")
+            self.tap(*AUTO_BATTLE, wait=1.5)
+            gear_on = self._wait_auto_gear(3.0)
+        if not gear_on:
+            # 兜底：用 OCR 再确认/点击几次
+            res = self._ensure_auto_battle_on()
+            if not self._auto_gear_present(res.image):
+                self.need_human("没有确认到自动战斗开启")
+        # 自动战斗开着时，齿轮里可设置「自动领取宝箱」倍率。每场都按本次目标重设，
+        # 否则 3 倍设置遇到体力只够 2 倍时，游戏会自动按 2 倍把体力领掉。
+        if not self._set_auto_claim_multiplier(multiplier):
+            self.tap(*AUTO_BATTLE, wait=1.2)
+            self.log("未能确认自动领取倍率，已关闭自动战斗，避免按错误倍率结算")
+            self.need_human(f"无法把自动领取倍率设为 {multiplier} 倍")
         # 等待结算
-        if res.has("自动战斗中"):
-            self.log("自动战斗已开启，等待结算")
-        else:
-            self.need_human("没有确认到「自动战斗中」，自动战斗未开启")
+        self.log(f"自动战斗已开启，自动领取倍率 {multiplier} 倍，等待结算")
         self.set_step("自动战斗进行中")
-        self.log("自动战斗开始，等待结算")
         deadline = time.time() + 360
         result = None
         chest_done = False
@@ -1369,6 +1548,18 @@ class BlueStarBot:
                 break
             if res.has("挑战失败") or res.has("战斗失败"):
                 self.need_human("战斗失败，需要人工处理")
+            # 自动战斗在战斗中途/结束后都可能自己关掉，导致停在“开启宝箱”或待机不动。
+            # 程序要一直盯着：齿轮不在（自动战斗被关）且仍在战斗界面时，点右上角重新打开。
+            # 战斗结算/转场画面没有战斗 HUD，不能往右上角盲点。
+            if self._battle_hud_present(res) and not self._auto_on(res):
+                self.log("自动战斗处于关闭状态，点击右上角重新开启")
+                self.tap(*AUTO_BATTLE, wait=1.5)
+                time.sleep(0.8)
+                res = self.read()
+                if self._auto_on(res):
+                    self.log("自动战斗已重新开启")
+                else:
+                    self.log("点击右上角后仍未检测到自动战斗")
         if result is None:
             self.need_human("等待战斗结算超时")
         self.log("战斗结算完成")
@@ -1483,6 +1674,18 @@ class BlueStarBot:
             )
             if stamina_after is None:
                 self.need_human("挑战结束后读不到体力")
+            expected = target * 30
+            spent = stamina - stamina_after
+            if spent > expected:
+                self.need_human(
+                    f"体力消耗超过本次目标：目标 {target} 倍应扣 {expected}，"
+                    f"实际从 {stamina} 变成 {stamina_after}"
+                )
+            elif spent != expected:
+                self.log(
+                    f"提示：本次目标 {target} 倍应扣 {expected}，"
+                    f"实际体力 {stamina} -> {stamina_after}"
+                )
             time.sleep(1)
         if battles >= max_runs:
             res = self.read()
@@ -1561,7 +1764,13 @@ class BlueStarBot:
                     self.need_human("活跃度奖励预览关不掉")
             self.set_step(f"点击 {threshold} 活跃度宝箱")
             self.tap(x, y, wait=1.5)
-            res = self.read()
+            # 奖励弹窗/奖励预览可能晚一两秒才出现，等一会儿再判断
+            res = self.wait_until(
+                lambda r: any(t in r.text for t in LOOT_POPUP_TEXTS) or "奖励预览" in r.text,
+                timeout=6,
+                interval=1.0,
+                desc=f"{threshold} 活跃度宝箱",
+            )
             if any(t in res.text for t in LOOT_POPUP_TEXTS):
                 self.log(f"领取 {threshold} 活跃度宝箱")
                 self.dismiss_reward()
@@ -1576,6 +1785,9 @@ class BlueStarBot:
                 res = self.read()
                 if "奖励预览" in res.text:
                     self.need_human("活跃度奖励预览关不掉")
+            elif "日活跃度" in res.text:
+                # 已领过的低档宝箱有时点了没有任何弹窗；仍停在活跃页面就继续，不算失败
+                self.log(f"{threshold} 活跃度宝箱没有奖励弹窗，可能已经领过，继续")
             else:
                 self.need_human(f"点击 {threshold} 活跃度宝箱后没有出现奖励，也没有奖励预览")
             time.sleep(0.5)
@@ -1594,7 +1806,14 @@ class BlueStarBot:
         points = self._read_activity_points()
         self.log(f"日常活跃度: {points}/100")
         if points < 100:
-            self.need_human(f"日常活跃度只有 {points}/100，还没有到 100，无法领完奖励")
+            # 领取后的数字有滚动动画，OCR 可能先读到 99；稍等再确认几次
+            end = time.time() + 12
+            while time.time() < end and points < 100:
+                time.sleep(1.5)
+                points = self._read_activity_points()
+                self.log(f"日常活跃度: {points}/100")
+            if points < 100:
+                self.need_human(f"日常活跃度只有 {points}/100，还没有到 100，无法领完奖励")
         self.set_step("领取活跃度宝箱")
         self._claim_activity_chests(points)
 
