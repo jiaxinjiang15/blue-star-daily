@@ -59,6 +59,11 @@ MENU_ACTIVITY = (2308, 92)
 MENU_HOME_HUB = (930, 1180)
 MENU_HOME = (1177, 1181)
 MENU_COMMISSION = (2349, 938)
+MENU_HANDBOOK = (2122, 92)  # 主菜单右上「游记」图标
+
+# 普罗米利亚游记页面底部页签
+HANDBOOK_TAB_REWARD = (1098, 1217)
+HANDBOOK_TAB_TASK = (1627, 1217)
 
 # 家园中枢
 HUB_BASKET = (669, 748)
@@ -112,6 +117,7 @@ TASK_LABELS = {
     "home": "家园领取",
     "seeds": "种子购买/排序",
     "stamina": "清体力",
+    "handbook": "游记手册",
     "activity": "日常活跃",
 }
 
@@ -622,6 +628,9 @@ class BlueStarBot:
                 self.tap(*HOME_HUB_X, wait=1.5)
                 continue
             if "日常活跃" in t or "周常活跃" in t:
+                self.tap(*X_CLOSE, wait=1.5)
+                continue
+            if "普罗米利亚游记" in t or "游记等级" in t:
                 self.tap(*X_CLOSE, wait=1.5)
                 continue
             if "基础材料" in t and "单人挑战" in t:
@@ -1693,6 +1702,84 @@ class BlueStarBot:
             if stamina is not None and stamina >= 30:
                 self.need_human(f"已达到最大挑战次数 {max_runs}，但体力仍未清完")
 
+    # ------------------------------------------------------------------ handbook
+    def _handbook_is_tasks_tab(self, res: OcrResult) -> bool:
+        return "日常任务" in res.text or "周常任务" in res.text or "本期任务" in res.text
+
+    def _handbook_is_reward_tab(self, res: OcrResult) -> bool:
+        return (
+            "基础版游记" in res.text
+            or "豪华版游记" in res.text
+            or "游记等级" in res.text
+        ) and not self._handbook_is_tasks_tab(res)
+
+    def _handbook_switch_tab(self, tab: str):
+        """切到游记的「奖励」或「任务」页签。"""
+        want_tasks = tab == "任务"
+        res = self.read()
+        if self._handbook_is_tasks_tab(res) == want_tasks:
+            return res
+        clicked = False
+        for it in res.find_all(tab, exact=True):
+            if it.cy > 1000:
+                self.log(f"切换游记页签「{tab}」@({it.cx},{it.cy})")
+                self.tap(it.cx, it.cy, wait=1.5)
+                clicked = True
+                break
+        if not clicked:
+            self.tap(*(HANDBOOK_TAB_TASK if want_tasks else HANDBOOK_TAB_REWARD), wait=1.5)
+        res = self.wait_until(
+            lambda r: self._handbook_is_tasks_tab(r)
+            if want_tasks
+            else self._handbook_is_reward_tab(r),
+            timeout=12,
+            interval=1.0,
+            desc=f"游记{tab}页签",
+        )
+        if want_tasks and not self._handbook_is_tasks_tab(res):
+            self.need_human("没有切换到游记「任务」页签")
+        if not want_tasks and not self._handbook_is_reward_tab(res):
+            self.need_human("没有切换到游记「奖励」页签")
+        return res
+
+    def _claim_handbook_tab(self, tab: str):
+        """在游记的某个页签点「一键领取」；没有这个按钮就跳过，不算失败。"""
+        self.set_step(f"游记·{tab}页签")
+        self._handbook_switch_tab(tab)
+        res = self.read()
+        btn = res.find_one("一键领取")
+        if btn is None:
+            self.log(f"游记·{tab} 没有「一键领取」，跳过")
+            return False
+        self.log(f"游记·{tab} 点击「一键领取」@({btn.cx},{btn.cy})")
+        self.tap(btn.cx, btn.cy, wait=2.0)
+        self.dismiss_reward()
+        return True
+
+    def claim_handbook(self):
+        """清完体力后：打开普罗米利亚游记，奖励和任务两页各点一次「一键领取」。"""
+        self.log("===== 普罗米利亚游记领取 =====")
+        self.to_main_menu()
+        self.set_step("打开普罗米利亚游记")
+        res = self.read()
+        if not self.click_text(res, "游记", exact=True, region=(1600, 60, 2500, 140), wait=2.0):
+            self.tap(*MENU_HANDBOOK, wait=2.0)
+        res = self.wait_until(
+            lambda r: "普罗米利亚游记" in r.text or "游记等级" in r.text,
+            timeout=20,
+            interval=1.5,
+            desc="普罗米利亚游记",
+        )
+        if not ("普罗米利亚游记" in res.text or "游记等级" in res.text):
+            self.need_human("没有打开普罗米利亚游记")
+        claimed = self._claim_handbook_tab("奖励")
+        claimed = self._claim_handbook_tab("任务") or claimed
+        if not claimed:
+            self.log("游记两个页签都没有可用的「一键领取」，本次跳过")
+        self.set_step("关闭普罗米利亚游记")
+        self.tap(*X_CLOSE, wait=1.5)
+        self.to_main_menu()
+
     # ------------------------------------------------------------------ activity
     def _read_activity_points(self) -> int:
         image = self.screenshot()
@@ -1889,6 +1976,8 @@ class BlueStarBot:
                     self.deposit_seeds()
                 elif task == "stamina":
                     self.clear_stamina()
+                elif task == "handbook":
+                    self.claim_handbook()
                 elif task == "activity":
                     self.claim_activity()
                 self.completed.append(task)

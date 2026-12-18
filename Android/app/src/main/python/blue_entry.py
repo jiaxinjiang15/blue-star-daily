@@ -12,7 +12,7 @@ from app_bot import AppBot
 
 _ENGINE = None
 
-TASKS = ["home", "seeds", "stamina", "activity"]
+TASKS = ["home", "seeds", "stamina", "handbook", "activity"]
 
 
 def _engine():
@@ -66,7 +66,7 @@ def run_all():
         if result == 0:
             bridge.setState("今日已完成")
             try:
-                bridge.notifyDone("蓝色 · 今日完成", "家园、种子、体力和日常活跃都处理完了。")
+                bridge.notifyDone("蓝色 · 今日完成", "家园、种子、体力、游记手册和日常活跃都处理完了。")
             except Exception:
                 pass
             return "done"
